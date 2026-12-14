@@ -29,6 +29,7 @@ from maa.custom_action import CustomAction
 
 from maapetit.agent.client_config import parse_custom_param
 from maapetit.agent import diagnostics
+from maapetit.agent.task_control import task_time
 from maapetit.agent.daily.exploration import DialogueDetector, PickupDetector
 from maapetit.agent.daily.runtime import Runtime
 from maapetit.agent.fishing_vision import (
@@ -596,6 +597,10 @@ def _stamina_toast_visible(runtime: Runtime, food_vision: FoodVision, frame: Fra
     return False
 
 
+EAT_IDLE_ROUNDS = 3  # `_ensure_stamina`: rounds of waiting for the idle screen before eating.
+EAT_IDLE_ROUND_S = 3.0
+
+
 def _make_axe_idle_ready_fn(
     runtime: Runtime,
     vision: TreeChoppingVision,
@@ -653,6 +658,31 @@ def _ensure_stamina(
         return (False, 0, frame)
 
     ready_fn = _make_axe_idle_ready_fn(runtime, vision, dialogue_detector=dialogue_detector)
+    # `perform_safe_eat` waits only ~2.6 s for the idle screen and then gives up for good (12-14 14:53: Z was
+    # never pressed and the run stopped as "food used up"). Wait longer here first, in rounds.
+    latest_idle = frame
+    for round_i in range(EAT_IDLE_ROUNDS):
+        if runtime.stopped:
+            return (False, 0, latest_idle)
+        deadline = task_time.monotonic() + EAT_IDLE_ROUND_S
+        while not runtime.stopped and task_time.monotonic() < deadline:
+            got = runtime.capture()
+            if got is not None:
+                latest_idle = got
+            if latest_idle is not None and ready_fn(latest_idle):
+                break
+            runtime.sleep(0.15)
+        if latest_idle is not None and ready_fn(latest_idle):
+            frame = latest_idle
+            break
+        _save_trace_snapshot(f"eat_not_idle_{round_i + 1}", latest_idle)
+        runtime.log(f"进食前第 {round_i + 1} 轮等待空闲主界面未就绪，继续等待。", detail=True)
+    else:
+        runtime.log(
+            "体力不足需要进食，但一直等不到空闲主界面（看不到 Tab 斧头图标，或有弹窗/对话/地图遮挡），"
+            "没有按 Z，自动砍树安全停止。"
+        )
+        return (False, 0, latest_idle)
     # A swing can hit "没力气" while the hunger bar is not at 0 yet, with only the OCR toast as evidence.
     # Then `perform_safe_eat` would read the first idle frame as recovered unless it also waits for the
     # toast to go, so `Z` actually has to land before chopping resumes.
