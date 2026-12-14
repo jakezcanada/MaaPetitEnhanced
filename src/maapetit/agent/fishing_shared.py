@@ -552,6 +552,10 @@ def wait_for_bite(
             save_fish_trace(f"{trace_tag}_{trace_n % FISH_TRACE_BITE_KEEP:03d}_{now_b - bite_start:04.1f}s", frame)
             trace_n += 1
         hit = vision.detect_bite(frame)
+        if hit is None:
+            # Newer game builds light the rod button instead of showing the hook icon.
+            detect_button = getattr(vision, "detect_bite_button", None)
+            hit = detect_button(frame) if detect_button is not None else None
         if hit is not None:
             save_fish_trace(f"{trace_tag}_hit", frame)
             if debug_hud.is_active():

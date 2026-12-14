@@ -993,6 +993,10 @@ WHEEL_CENTER_XY = (640, 360)
 WHEEL_ROD_DEFAULT_XY = (642, 206)
 RED_LINE_ROI = (80, 100, 1120, 480)
 
+# The rod action button (bottom right, `ROD_ACTION_ACTIVE_ROI` while the line is in the water) fills bright
+# yellow when a fish bites. Since 12-13 the game shows that instead of the golden hook icon over the bobber
+# (developer frames: idle ~20 lit px, bite 4100-5100; other HUD states seen up to ~960).
+BITE_BUTTON_LIT_MIN_PX = 2500
 BITE_SCALES = (0.72, 0.80, 0.88, 0.96, 1.00, 1.08, 1.18, 1.30)
 BITE_CC_THRESHOLD = 0.78
 BITE_SQ_THRESHOLD = 0.70
@@ -1501,6 +1505,20 @@ class FishingVision:
         return best
 
     @timed_fn("recognition")
+    def detect_bite_button(self, frame: Frame) -> BiteHit | None:
+        """The rod action button lit yellow: a fish took the bait (`BITE_BUTTON_LIT_MIN_PX`)."""
+        if frame is None or frame.ndim != 3 or frame.shape[1] < 1200:
+            return None
+        x, y, w, h = ROD_ACTION_ACTIVE_ROI
+        c = frame[y : y + h, x : x + w].astype(np.int16)
+        b, g, r = c[..., 0], c[..., 1], c[..., 2]
+        lit = (r >= 100) & (g >= 110) & ((r - b) >= 40) & ((g - b) >= 55)
+        n = int(np.count_nonzero(lit))
+        if n < BITE_BUTTON_LIT_MIN_PX:
+            return None
+        frac = n / float(w * h)
+        return BiteHit(scale=1.0, cc_score=frac, sq_score=frac, box=(x, y, w, h))
+
     def detect_bite(self, frame: Frame) -> BiteHit | None:
         """Multi-scale shape + color match for the golden hook bite icon.
 
