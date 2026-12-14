@@ -184,6 +184,9 @@ SOIL_SUNLIT_H = (12, 20)
 SOIL_SUNLIT_S_MIN = 150
 SUNLIT_SEEN_V_MAX = 200  # Sunlit soil read from the frame itself (see `_segment_line_route_uncached`).
 SUNLIT_SEEN_MIN_PX = 4000
+TASK_GRASS_BAND_PX = 25  # `_grass_above`: rows above a side tile looked at.
+TASK_GRASS_H = (30, 60)
+TASK_GRASS_ABOVE_MIN = 0.3
 # Sand dims toward sunrise and sunset (the tile route's sunset tan read V 88-188): below `SUN_FULL` its floor
 # slides from `TASK_DAY_V_MIN` down to `TASK_TWILIGHT_V_MIN` at the horizon.
 SUN_FULL = 0.75
@@ -1015,6 +1018,20 @@ def _soil_sv_near(hsv: Frame, soil: Frame, line: Frame, leg_x) -> tuple[float, f
     return float(np.median(hsv[y0:y1, :, 1][sel])), float(np.median(hsv[y0:y1, :, 2][sel]))
 
 
+def _grass_above(hsv: Frame, box) -> bool:
+    """Grass shows in the band just above a side tile; a trunk's base goes on up into more trunk.
+
+    12-14 14:47: beige trunks read as tiles (green above 0.00-0.01, real tiles 0.94-1.00) and the
+    character walked into one; ginkgo crowns in older screenshots read 0.00-0.06.
+    """
+    x, y, w = int(box[0]), int(box[1]), int(box[2])
+    band = hsv[max(0, y - TASK_GRASS_BAND_PX) : y, x : x + w]
+    if band.size == 0:
+        return True
+    hue = band[..., 0]
+    return float(np.mean((hue >= TASK_GRASS_H[0]) & (hue <= TASK_GRASS_H[1]))) >= TASK_GRASS_ABOVE_MIN
+
+
 def _task_tiles(
     hsv: Frame, lighting: str, light: LineLight, soil: Frame, line: Frame, leg_x
 ) -> tuple[ForwardChopTile, ...]:
@@ -1049,6 +1066,8 @@ def _task_tiles(
             side = "west" if off < 0 else "east"
         else:
             continue  # Beside some other stretch of road, not this leg.
+        if lighting == "day" and side in ("west", "east") and not _grass_above(hsv, stats[i]):
+            continue  # A trunk's base or a ginkgo crown in sand colors: a tile has grass above it.
         x0 = int(stats[i, 0])
         out.append(ForwardChopTile((cx, cy), cx - float(ox), cy - float(oy), side, area, x0, x0 + int(stats[i, 2])))
         rows.append((int(stats[i, 1]), int(stats[i, 1]) + int(stats[i, 3])))
