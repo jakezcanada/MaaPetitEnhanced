@@ -52,6 +52,8 @@ LINE_DUSK_BLUE_V_MIN = 110
 # than the line (~20 px across in the top-down view) but narrower than a road tile.
 LINE_TOPHAT_KERNEL_PX = 41
 LINE_TOPHAT_MIN = 40  # 12-14 14:14: a hazy line read V ~178 on soil V ~130 (+48).
+LINE_TOP_OPEN_X = (390, 760)  # Top-band columns with no HUD icon (`_line_hud_mask`).
+LINE_TOP_ROW = 2  # `_resume_ahead` scans up to here.
 # 耕种土路: dark and unsaturated at night (12-11 21:04 run: V 25-64, S 0-54), brown (H 10-20) by day. Grass
 # (teal / yellow-green) is neither. The lavender beach sand is unsaturated too but far brighter at night
 # (V 140-161) and purple (H 131-143), so neither rule takes it: read as soil, it let the white-and-blue deck
@@ -456,6 +458,17 @@ class _LineScene:
 _LINE_CACHE: list[tuple[object, _LineScene]] = []
 
 
+def _line_hud_mask(h: int, w: int) -> Frame:
+    """`build_chop_hud_mask` with the top band kept only over the HUD's icons (left and right).
+
+    The middle of the top band is open ground: a leg going on past a crown shows there (12-14 14:19 run).
+    """
+    hud = build_chop_hud_mask(h, w).copy()
+    top = max(1, int(round(92 * h / 720.0)))
+    hud[:top, int(round(LINE_TOP_OPEN_X[0] * w / 1280.0)) : int(round(LINE_TOP_OPEN_X[1] * w / 1280.0))] = 0
+    return hud
+
+
 def segment_line_route(frame: Frame) -> tuple[Frame, Frame, Frame]:
     """Return read-only masks (line, soil) and the HSV frame."""
     return _line_scene(frame).masks
@@ -512,7 +525,7 @@ def _line_beside_soil(hsv: Frame, soil: Frame, light: LineLight) -> Frame:
     left = cv2.dilate(s8, np.ones((1, k), np.uint8), anchor=(k - 1, 0))
     right = cv2.dilate(s8, np.ones((1, k), np.uint8), anchor=(0, 0))
     seed = (cand & (cv2.bitwise_or(left, right) > 0)).astype(np.uint8)
-    seed[build_chop_hud_mask(h, w) > 0] = 0
+    seed[_line_hud_mask(h, w) > 0] = 0
     n, labels, stats, _ = cv2.connectedComponentsWithStats(seed, connectivity=8)
     out = np.zeros((h, w), np.uint8)
     for i in range(1, n):
@@ -573,7 +586,7 @@ def _segment_line_route_uncached(frame: Frame, light: LineLight) -> tuple[Frame,
         if np.array_equal(grown, seed):
             break
         seed = grown
-    seed[build_chop_hud_mask(h, w) > 0] = 0
+    seed[_line_hud_mask(h, w) > 0] = 0
 
     n, labels, stats, _ = cv2.connectedComponentsWithStats(seed, connectivity=8)
     out = np.zeros((h, w), np.uint8)
@@ -749,7 +762,7 @@ def _resume_ahead(
     run_rows = 0
     first_seen: int | None = None
     y = y_start
-    while y > 92:
+    while y > LINE_TOP_ROW:
         x = leg_x(y)
         xa = int(max(0, x - LEG_TRACK_TOL_PX - LINE_RUN_MAX_W))
         xb = int(min(w, x + LEG_TRACK_TOL_PX + LINE_RUN_MAX_W))
