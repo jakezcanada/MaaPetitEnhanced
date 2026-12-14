@@ -16,7 +16,7 @@ triggering `@agent_action` registration.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 from typing import Literal, Protocol
 
@@ -90,6 +90,9 @@ OFF_ROAD_MAX_RECOVERIES: int = 3
 # Walking with the camera off by up to this goes uncorrected (12-13 21:25 run: +1.7° all along a leg).
 LINE_YAW_RETRIM_DEG: float = 1.2
 LINE_SKEW_MIN_ROWS: int = 60
+# A leg this steep from this few rows is scraps around an object on the road, not the line (`observe_frame`).
+JUNK_LEG_SKEW_DEG: float = 8.0
+JUNK_LEG_MAX_ROWS: int = 40
 YAW_BIG_TURN_DEG: float = 15.0
 YAW_BIG_TURN_MAX_PX: int = 780
 LEG_GOES_ON_PX: float = 40.0
@@ -972,6 +975,22 @@ class LineRouteNavigator:
             if refreshed is not None:
                 frame = refreshed
                 view = self.observe(frame)
+        if (
+            view.rail_x is not None
+            and view.skew_deg is not None
+            and abs(view.skew_deg) > JUNK_LEG_SKEW_DEG
+            and view.leg_rows < JUNK_LEG_MAX_ROWS
+        ):
+            # The camera is squared on the line, so a real leg reads near 0°: a steep one fitted from a few
+            # rows is scraps around something on the road (a plant, 12-14 14:37: -14° from 29 rows, and the
+            # recenter stepped off toward the trunks). Treat the line as hidden here.
+            runtime.log(
+                f"白线被路上的物件挡住（读数 {view.skew_deg:+.1f}°/{view.leg_rows} 行不可信），按原方向继续。",
+                detail=True,
+            )
+            view = replace(
+                view, rail_x=None, skew_deg=None, ahead_px=0.0, behind_px=0.0, branches=(), under_feet=False
+            )
 
         if probe is not None:
             p_dur, p_view = probe
