@@ -133,7 +133,10 @@ SIDE_VIEW_MAX_STEPS: int = 14
 SIDE_ROW_TOL_PX: float = 12.0
 SIDE_ROW_PX_PER_S: float = 225.0
 SIDE_ROW_GLIDE_PX: float = 18.0
-SIDE_ROW_MAX_S: float = 0.25
+SIDE_ROW_MAX_S: float = 0.40
+# A W/S tap from standing (facing A/D) first turns the character: taps <= ~0.11 s did not move it at all.
+SIDE_ROW_DEAD_S: float = 0.16
+SIDE_ROW_MIN_S: float = 0.18
 SIDE_SKEW_HALF_W_PX: int = 420
 SIDE_SKEW_MAX_THICK_PX: int = 22
 SIDE_SKEW_MIN_COLS: int = 30
@@ -783,7 +786,10 @@ class LineRouteNavigator:
                     break
                 row_err = got[1] - oy  # > 0: the line is below the feet (the character drifted up).
                 if abs(row_err) > SIDE_ROW_TOL_PX:
-                    fix = max(0.08, min(SIDE_ROW_MAX_S, (abs(row_err) - SIDE_ROW_GLIDE_PX) / SIDE_ROW_PX_PER_S))
+                    fix = max(
+                        SIDE_ROW_MIN_S,
+                        min(SIDE_ROW_MAX_S, SIDE_ROW_DEAD_S + (abs(row_err) - SIDE_ROW_GLIDE_PX) / SIDE_ROW_PX_PER_S),
+                    )
                     hold_binding_timed(adapter, "backward" if row_err > 0 else "forward", fix)
                     runtime.sleep(0.10)
                     frame = runtime.capture()
@@ -906,6 +912,18 @@ class LineRouteNavigator:
             if missing_line_msg:
                 runtime.log(missing_line_msg)
             return LineStartupResult(False, frame, view, light, None, reason="no_start_line")
+        if k_start == 2 and align_camera:
+            # Only the line behind shows: crowns may hide the way on ahead (12-14 13:29 run). Look along the line
+            # from the side first; turn around only if nothing runs on ahead either way.
+            net = self._side_view_past_crown(runtime, adapter)
+            if net is not None:
+                k_start = 0
+                frame = _capture_or(runtime, frame)
+                view = self.observe(frame)
+                if view.rail_x is None or abs(view.rail_x - float(PLAYER_TILE_CENTER_XY[0])) > START_RAIL_MAX_PX:
+                    # The side walk ended away from a leg to follow up the screen: go on as from a fresh start.
+                    k_retry = start_quarter_turns(view)
+                    k_start = 0 if k_retry is None else k_retry
         if k_start != 0:
             if not align_camera:
                 if no_camera_msg:
