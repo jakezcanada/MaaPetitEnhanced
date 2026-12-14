@@ -40,6 +40,32 @@ from maapetit.agent.protocols import (
 from maapetit.agent.task_control import task_time
 from maapetit.agent.time_budget import timed
 
+FISH_TRACE_PREFIX = "fish_trace_"
+FISH_TRACE_BITE_EVERY_S = 0.4
+FISH_TRACE_BITE_KEEP = 60
+FISH_TRACE_CASTS_KEPT = 3  # Frames of the last few bite waits (`fish_trace_c<N>_...`).
+_fish_trace_wait_idx = 0
+
+
+def _fish_trace_enabled() -> bool:
+    import os
+
+    return os.environ.get("PI_MAAPETIT_DEV_MODE", "0").strip() == "1"
+
+
+def save_fish_trace(tag: str, frame: Frame | None) -> None:
+    """Save a UID-masked frame as `debug/vision/fish_trace_<tag>.jpg` (developer mode only)."""
+    if not _fish_trace_enabled() or frame is None or not getattr(frame, "size", 0):
+        return
+    try:
+        from maapetit.agent import diagnostics
+
+        trace_dir = diagnostics.ROOT / "debug" / "vision"
+        trace_dir.mkdir(parents=True, exist_ok=True)
+        diagnostics.save_image(trace_dir / f"{FISH_TRACE_PREFIX}{tag}.jpg", frame, full_frame=True)
+    except Exception:
+        pass
+
 if TYPE_CHECKING:
     from maapetit.agent.coastal_vision import CastReticle
 
@@ -473,6 +499,19 @@ def wait_for_bite(
     """Wait for the golden hook bite icon while monitoring popups, network disconnects, and escape."""
     bite_deadline = task_time.monotonic() + bite_timeout
     bite_start = task_time.monotonic()
+    trace_n, trace_at = 0, -1.0
+    global _fish_trace_wait_idx
+    _fish_trace_wait_idx += 1
+    trace_tag = f"c{_fish_trace_wait_idx % FISH_TRACE_CASTS_KEPT}"
+    if _fish_trace_enabled():
+        try:
+            from maapetit.agent import diagnostics
+
+            for old in (diagnostics.ROOT / "debug" / "vision").glob(f"{FISH_TRACE_PREFIX}{trace_tag}_*.jpg"):
+                old.unlink(missing_ok=True)
+        except Exception:
+            pass
+    save_fish_trace(f"{trace_tag}_start", initial_frame)
     tab_return_streak = occluded_hud_streak = 0
     last_popup_check_at = last_net_check_at = bite_start
     frame = initial_frame
@@ -508,8 +547,13 @@ def wait_for_bite(
             if early_net is not None:
                 return early_net
 
+        if _fish_trace_enabled() and now_b - trace_at >= FISH_TRACE_BITE_EVERY_S:
+            trace_at = now_b
+            save_fish_trace(f"{trace_tag}_{trace_n % FISH_TRACE_BITE_KEEP:03d}_{now_b - bite_start:04.1f}s", frame)
+            trace_n += 1
         hit = vision.detect_bite(frame)
         if hit is not None:
+            save_fish_trace(f"{trace_tag}_hit", frame)
             if debug_hud.is_active():
                 cc_v = float(getattr(hit, "cc_score", 0.0) or 0.0)
                 sq_v = float(getattr(hit, "sq_score", 0.0) or 0.0)
