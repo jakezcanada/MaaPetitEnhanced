@@ -80,6 +80,25 @@ OPPOSITE_DIR: dict[str, str] = {
     "east": "west",
     "west": "east",
 }
+# Where lines running straight ahead on the ground meet on screen (1280x720, camera pitched by
+# `pitch_to_top_down`). Calibrated from live frames of a straight white line, one with the character on
+# it and one with it beside the line: the two lines meet here. The camera is not truly top-down, so a
+# line straight ahead but off to one side leans toward this point instead of being vertical, and a line
+# read with a flat (affine) model under-reads the camera's yaw (12-13 19:19 frame: -1.0 deg for -1.9).
+# `None`: plain top-down (affine) view, as rendered by the unit-test worlds.
+_camera_vanishing_xy: tuple[float, float] | None = (639.0, -750.0)
+
+
+def set_camera_vanishing_point(xy: tuple[float, float] | None) -> None:
+    """Set the forward vanishing point used to undo perspective (`None` = top-down camera)."""
+    global _camera_vanishing_xy
+    _camera_vanishing_xy = None if xy is None else (float(xy[0]), float(xy[1]))
+
+
+def camera_vanishing_point() -> tuple[float, float] | None:
+    return _camera_vanishing_xy
+
+
 DIR_TO_KEY_NAME: dict[str, str] = {
     "north": "forward",
     "south": "backward",

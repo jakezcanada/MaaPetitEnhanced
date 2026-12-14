@@ -127,7 +127,7 @@ def test_blind_waits_after_facing_before_swing():
     rt.sleep.side_effect = lambda seconds: events.append(('wait', seconds))
 
     def swing(*args, **kwargs):
-        events.append(('swing', kwargs['reface_wait_s']))
+        events.append(('swing', 'reface_wait_s' in kwargs))
         return 'stopped', 0
 
     with (patch.object(tc, '_ensure_stamina', return_value=(True, 0, None)),
@@ -138,7 +138,7 @@ def test_blind_waits_after_facing_before_swing():
             face_seconds=layout.turn_ms / 1000, face_wait_s=layout.face_wait_ms / 1000,
             chop_hits=3, chop_interval_s=1.7, pickup_hold_s=1.0, auto_eat=True, chop_hold_s=3.5,
         )
-    assert events == [('right', 0.02), ('wait', 0.5), ('swing', 0.5)]
+    assert events == [('right', 0.02), ('wait', 0.5), ('swing', False)]
 
 
 @pytest.mark.parametrize('dy', [-118, 0, 142])
@@ -289,7 +289,8 @@ def test_blind_logs_stopped_summary_on_navigation_error():
     rt._foreground_input.return_value.release.assert_called_once()
 
 
-def test_face_wait_applies_to_reface_without_face_seconds():
+def test_no_reface_after_eating_mid_hold():
+    # Eating changes neither position nor facing: the held swing gets no re-face key or wait to use.
     rt = Mock(stopped=False)
     vision = Mock(axe_action_ready=False)
     with (patch.object(tc, '_ensure_stamina', return_value=(True, 0, None)),
@@ -299,4 +300,6 @@ def test_face_wait_applies_to_reface_without_face_seconds():
             rt, Mock(), vision, Mock(), None, None, ref_frame=Mock(), grid=None, forced_tree_dir='east',
             face_wait_s=0.33, chop_hits=3, chop_interval_s=1.7, pickup_hold_s=1.0, auto_eat=True, chop_hold_s=3.5,
         )
-    assert hold.call_args.kwargs['reface_wait_s'] == 0.33
+    assert 'reface_wait_s' not in hold.call_args.kwargs
+    assert 'reface_s' not in hold.call_args.kwargs
+    assert 'face_key' not in hold.call_args.kwargs

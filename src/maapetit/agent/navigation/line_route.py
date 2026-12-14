@@ -39,6 +39,7 @@ from maapetit.agent.tree_chopping_line import (
     game_hour_now,
     line_light,
     observe_line_route,
+    segment_line_route,
     set_line_light,
 )
 from maapetit.agent.tree_chopping_vision import (
@@ -46,13 +47,17 @@ from maapetit.agent.tree_chopping_vision import (
     GRID_STEP_Y,
     PLAYER_TILE_CENTER_XY,
     ForwardChopTile,
+    build_player_sprite_mask,
 )
 
 _LSHIFT_BINDING = Binding("key", VK_LSHIFT)
 
 # --- Shared walking & camera tuning -------------------------------------------
 DEFAULT_WALK_STEP_S: float = 0.22
-YAW_ALIGN_TOL_DEG: float = 2.5
+# Square the camera to within this (deg). The leg's yaw is read with perspective undone
+# (`_skew_from_leg`), good to ~0.2 deg on live frames; 2.5 left a visibly leaning line (12-13 19:19 frame).
+YAW_ALIGN_TOL_DEG: float = 0.75
+YAW_MIN_DRAG_PX: int = 8
 YAW_PX_PER_DEG: float = 17.2
 YAW_DAMPED_PX_PER_DEG: float = 12.2
 YAW_CAMERA_SETTLE_S: float = 0.18
@@ -82,7 +87,8 @@ LATERAL_TRIM_MIN_S: float = 0.08
 OFF_ROAD_MAX_RECOVERIES: int = 3
 
 # --- White-line route state-machine constants ---------------------------------
-LINE_YAW_RETRIM_DEG: float = 5.0
+# Walking with the camera off by up to this goes uncorrected (12-13 21:25 run: +1.7° all along a leg).
+LINE_YAW_RETRIM_DEG: float = 1.2
 LINE_SKEW_MIN_ROWS: int = 60
 YAW_BIG_TURN_DEG: float = 15.0
 YAW_BIG_TURN_MAX_PX: int = 780
@@ -106,6 +112,33 @@ CORNER_MATCH_PX: float = 150.0
 PROGRESS_TILE_MAX_DY_PX: float = 190.0
 CORNER_PASSED_DY_PX: float = 80.0
 HIDDEN_WALK_MAX: int = 6
+# Side view under a crown: a crown hides the ground above its trunk on screen, so with the camera turned 90°
+# (the trees' side up) the line runs across the screen through the feet, clear of the crowns, and `A`/`D`
+# walk along it. The walk aims at where that line ends (at a hidden turn: the corner), then the camera
+# turns back and the corner reads as usual (12-13 21:12 run: a left turn under ginkgo crowns, walked past).
+SIDE_VIEW_BAND_PX: int = 70  # Rows around the feet row searched for the line across the screen.
+SIDE_VIEW_ROW_MIN_PX: int = 40  # Line pixels a row needs to count as the line across the screen.
+SIDE_VIEW_ROW_HALF_PX: int = 12
+SIDE_VIEW_GAP_PX: int = 120  # Gaps along it bridged (a leftover crown, the axe).
+SIDE_VIEW_MIN_RUN_PX: float = 60.0  # It must reach this far past the feet the way the route goes.
+SIDE_VIEW_ARRIVE_PX: float = 35.0
+SIDE_VIEW_PX_PER_S: float = 300.0
+SIDE_VIEW_GLIDE_PX: float = 25.0
+SIDE_VIEW_STEP_MAX_S: float = 0.45
+SIDE_VIEW_MAX_STEPS: int = 14
+# Where the walk across ends, the line turning up or down from the feet is the next leg (12-13 21:16 run:
+# turning the camera back put that leg under the same crowns again).
+# Keep the feet on the line across the screen while walking along it: a camera a little off 90° walks the
+# character up or down off it (12-13 21:25 run: it ran upward while walking right).
+SIDE_ROW_TOL_PX: float = 12.0
+SIDE_ROW_PX_PER_S: float = 225.0
+SIDE_ROW_GLIDE_PX: float = 18.0
+SIDE_ROW_MAX_S: float = 0.25
+SIDE_SKEW_HALF_W_PX: int = 420
+SIDE_SKEW_MAX_THICK_PX: int = 22
+SIDE_SKEW_MIN_COLS: int = 30
+SIDE_TURN_HALF_W_PX: int = 60
+SIDE_TURN_MIN_PX: int = 400
 PROGRESS_SAMPLE_MAX_PX: float = 260.0
 WALK_GLIDE_PX: float = 15.0
 CORNER_BEHIND_SEEN_PX: float = CORNER_PASSED_DY_PX + GRID_STEP_Y
@@ -230,6 +263,85 @@ def drag_yaw(
         runtime.sleep(0.055)
 
 
+def side_line_reach(frame: Frame, sign: int) -> tuple[float, float] | None:
+    """With the camera turned 90°: how far (px) the line across the screen through the feet runs the
+    `sign` way (`+1` right), and its row. `None` if no such line shows there."""
+    line = segment_line_route(frame)[0]
+    h, w = line.shape[:2]
+    ox, oy = PLAYER_TILE_CENTER_XY
+    sprite = build_player_sprite_mask(h, w) > 0
+    vis = (line > 0) & ~sprite
+    y0, y1 = max(0, oy - SIDE_VIEW_BAND_PX), min(h, oy + SIDE_VIEW_BAND_PX)
+    rows = np.flatnonzero(vis[y0:y1].sum(axis=1) >= SIDE_VIEW_ROW_MIN_PX)
+    if rows.size == 0:
+        return None
+    ry = y0 + int(np.median(rows))
+    r0, r1 = max(0, ry - SIDE_VIEW_ROW_HALF_PX), min(h, ry + SIDE_VIEW_ROW_HALF_PX + 1)
+    seen = vis[r0:r1].any(axis=0)
+    hidden = sprite[r0:r1].any(axis=0)  # Under the sprite: neither line nor gap.
+    x, last, real = int(ox), int(ox), 0
+    while 0 <= x < w:
+        if seen[x]:
+            last = x
+            real += 1
+        elif hidden[x]:
+            last = x
+        elif abs(x - last) > SIDE_VIEW_GAP_PX:
+            break
+        x += 1 if sign > 0 else -1
+    if real < 30:
+        return None
+    return (float((last - ox) * (1 if sign > 0 else -1)), float(ry))
+
+
+def side_line_skew(frame: Frame) -> float | None:
+    """With the camera turned 90°: camera yaw (deg) off the line across the screen through the feet.
+
+    That line runs screen-horizontal when the camera is square (its row has one depth, so perspective leaves it
+    level); its slope `dy/dx` reads as yaw `atan(slope / foreshorten)`, same sign as `line_skew`.
+    """
+    line = segment_line_route(frame)[0]
+    h, w = line.shape[:2]
+    ox, oy = PLAYER_TILE_CENTER_XY
+    sprite = build_player_sprite_mask(h, w) > 0
+    vis = (line > 0) & ~sprite
+    y0, y1 = max(0, oy - SIDE_VIEW_BAND_PX), min(h, oy + SIDE_VIEW_BAND_PX)
+    band = vis[y0:y1]
+    xs, ys = [], []
+    for x in range(max(0, ox - SIDE_SKEW_HALF_W_PX), min(w, ox + SIDE_SKEW_HALF_W_PX), 4):
+        rows = np.flatnonzero(band[:, x])
+        if rows.size >= 2 and rows[-1] - rows[0] <= SIDE_SKEW_MAX_THICK_PX:
+            xs.append(float(x))
+            ys.append(float(y0) + float(rows.mean()))
+    if len(xs) < SIDE_SKEW_MIN_COLS or max(xs) - min(xs) < 2 * SIDE_SKEW_MIN_COLS:
+        return None
+    ax, ay = np.asarray(xs), np.asarray(ys)
+    slope, icpt = np.polyfit(ax, ay, 1)
+    keep = np.abs(ay - (slope * ax + icpt)) <= 4.0  # Drop leaves, the corner and the axe.
+    if int(keep.sum()) >= SIDE_SKEW_MIN_COLS:
+        slope = float(np.polyfit(ax[keep], ay[keep], 1)[0])
+    fore = float(GRID_STEP_Y) / float(GRID_STEP_X)
+    return float(math.degrees(math.atan(float(slope) / fore)))
+
+
+def side_line_turn(frame: Frame) -> int:
+    """At the end of a walk along the line across the screen: where the line goes from the feet.
+
+    `-1`: up the screen (the next leg runs forward in this camera), `+1`: down, `0`: neither shows.
+    """
+    line = segment_line_route(frame)[0]
+    h, w = line.shape[:2]
+    ox, oy = PLAYER_TILE_CENTER_XY
+    sprite = build_player_sprite_mask(h, w) > 0
+    vis = (line > 0) & ~sprite
+    x0, x1 = max(0, ox - SIDE_TURN_HALF_W_PX), min(w, ox + SIDE_TURN_HALF_W_PX)
+    up = int(np.count_nonzero(vis[: max(0, oy - SIDE_VIEW_BAND_PX), x0:x1]))
+    down = int(np.count_nonzero(vis[min(h, oy + SIDE_VIEW_BAND_PX) :, x0:x1]))
+    if max(up, down) < SIDE_TURN_MIN_PX:
+        return 0
+    return -1 if up >= down else 1
+
+
 def line_skew(frame: Frame) -> float | None:
     """Camera yaw off the route grid from the fitted leg slope or the any-angle estimator."""
     view = observe_line_route(frame)
@@ -262,8 +374,8 @@ def align_camera_to_line(
             return skew
         cap = 220 if abs(skew) <= YAW_BIG_TURN_DEG else YAW_BIG_TURN_MAX_PX
         dx = max(-cap, min(cap, int(round(skew * YAW_DAMPED_PX_PER_DEG))))
-        if abs(dx) < 16:
-            dx = 16 if skew >= 0.0 else -16
+        if abs(dx) < YAW_MIN_DRAG_PX:
+            dx = YAW_MIN_DRAG_PX if skew >= 0.0 else -YAW_MIN_DRAG_PX
         drag_yaw(runtime, adapter, dx, camera_move_fn=camera_move_fn)
         runtime.sleep(YAW_CAMERA_SETTLE_S)
     pitch_to_top_down(runtime, adapter, steps=2, dy_step=160, camera_move_fn=camera_move_fn)
@@ -620,11 +732,106 @@ class LineRouteNavigator:
         self.blind_probes: int = 0
         self.back_steps: int = 0
         self.hidden_on_leg: bool = False
+        self.side_viewed_on_leg: bool = False
+        self.side_view_ok: bool = True
         self.consecutive_turnarounds: int = 0
 
     def close(self) -> None:
         """Restore default server-clock line light thresholds."""
         set_line_light(LineLight())
+
+    def _side_view_past_crown(self, runtime: Runtime, adapter: ForegroundInput) -> int | None:
+        """Turn the camera 90° (either way) and walk `A`/`D` along the line to where it ends or turns.
+
+        There, a line going up the screen is the next leg: the camera stays (the turn is done); going down,
+        the camera turns 180°; neither, it turns back. Returns the camera's net quarter turns (`0`: back as
+        it was), or `None` if no line showed either way. Once per leg.
+        """
+        self.side_viewed_on_leg = True
+        oy = float(PLAYER_TILE_CENTER_XY[1])
+        for k in (-1, 1):
+            if runtime.stopped:
+                return None
+            turn_quarter(runtime, adapter, k, camera_move_fn=self.camera_move_fn)
+            # `k = -1`: west comes up, so the way the route went (screen up) now runs to the right.
+            sign = 1 if k < 0 else -1
+            key = "right" if sign > 0 else "left"
+            # `turn_quarter` squared the camera on whatever the any-angle estimate read; square it on the line
+            # across the screen, which the walk follows (a tilt there walks the character off it).
+            for _ in range(4):
+                frame = runtime.capture()
+                skew = side_line_skew(frame) if frame is not None else None
+                if skew is None or abs(skew) <= YAW_ALIGN_TOL_DEG:
+                    break
+                dx = int(round(skew * YAW_DAMPED_PX_PER_DEG))
+                if abs(dx) < YAW_MIN_DRAG_PX:
+                    dx = YAW_MIN_DRAG_PX if skew >= 0.0 else -YAW_MIN_DRAG_PX
+                drag_yaw(runtime, adapter, max(-220, min(220, dx)), camera_move_fn=self.camera_move_fn)
+                runtime.sleep(YAW_CAMERA_SETTLE_S)
+            frame = runtime.capture()
+            got = side_line_reach(frame, sign) if frame is not None else None
+            if got is None or got[0] < SIDE_VIEW_MIN_RUN_PX:
+                turn_quarter(runtime, adapter, -k, camera_move_fn=self.camera_move_fn)
+                continue
+            runtime.log(
+                f"白线被树冠挡住：镜头转 90°，按 {'D' if sign > 0 else 'A'} 沿线横走（线还有 {got[0]:.0f}px）。",
+                detail=True,
+            )
+            trail = [f"{got[0]:.0f}@{got[1] - oy:+.0f}"]
+            for _ in range(SIDE_VIEW_MAX_STEPS):
+                if runtime.stopped or got is None:
+                    break
+                row_err = got[1] - oy  # > 0: the line is below the feet (the character drifted up).
+                if abs(row_err) > SIDE_ROW_TOL_PX:
+                    fix = max(0.08, min(SIDE_ROW_MAX_S, (abs(row_err) - SIDE_ROW_GLIDE_PX) / SIDE_ROW_PX_PER_S))
+                    hold_binding_timed(adapter, "backward" if row_err > 0 else "forward", fix)
+                    runtime.sleep(0.10)
+                    frame = runtime.capture()
+                    got = side_line_reach(frame, sign) if frame is not None else None
+                    trail.append(f"{'S' if row_err > 0 else 'W'}{fix:.2f}→{'-' if got is None else f'{got[1] - oy:+.0f}'}")
+                    if got is None:
+                        break
+                if got[0] <= SIDE_VIEW_ARRIVE_PX:
+                    break
+                travel = got[0] - SIDE_VIEW_ARRIVE_PX * 0.5 - SIDE_VIEW_GLIDE_PX
+                dur = max(0.08, min(SIDE_VIEW_STEP_MAX_S, travel / SIDE_VIEW_PX_PER_S))
+                hold_binding_timed(adapter, key, dur)
+                runtime.sleep(0.10)
+                frame = runtime.capture()
+                got = side_line_reach(frame, sign) if frame is not None else None
+                trail.append(
+                    f"{'D' if sign > 0 else 'A'}{dur:.2f}→{'-' if got is None else f'{got[0]:.0f}@{got[1] - oy:+.0f}'}"
+                )
+            turn = side_line_turn(frame) if frame is not None else 0
+            self.prev_rail_x = None
+            self.lateral_facing = None
+            self.pending_progress_px = 0.0
+            self.hidden_walks = 0
+            self.blind_probes = 0
+            self.grid_steps += 1
+            if turn < 0:
+                runtime.log(f"横走 {' '.join(trail)}：到拐角，下一段朝屏幕上方，镜头保持。", detail=True)
+                # The 90° turn was aligned on the line across the screen; square it on the next leg now.
+                align_camera_to_line(runtime, adapter, max_iters=4, camera_move_fn=self.camera_move_fn)
+                self.reset_leg()
+                return k
+            if turn > 0:
+                runtime.log(f"横走 {' '.join(trail)}：到拐角，下一段朝屏幕下方，镜头转 180°。", detail=True)
+                turn_quarter(runtime, adapter, 2, camera_move_fn=self.camera_move_fn)
+                self.reset_leg()
+                return -k
+            runtime.log(f"横走 {' '.join(trail)}，镜头转回。", detail=True)
+            turn_quarter(runtime, adapter, -k, camera_move_fn=self.camera_move_fn)
+            return 0
+        return None
+
+    def _crown_over_leg(self) -> bool:
+        """A crown was seen over the line ahead on this leg and no end of the line has shown.
+
+        Big crowns (ginkgo, 12-13 21:06 run) cover the line, the corner beyond and the character at once:
+        nothing of the line shows past the feet, so without this the missing line read as the route's end.
+        """
+        return self.hidden_on_leg and not self.end_seen_on_leg and self.hidden_walks < HIDDEN_WALK_MAX
 
     def reset_leg(self) -> None:
         """Reset per-leg corner/end tracking after a 90° corner, Z-bend jog, or 180° turnaround."""
@@ -636,6 +843,7 @@ class LineRouteNavigator:
         self.corner = None
         self.hidden_walks = 0
         self.hidden_on_leg = False
+        self.side_viewed_on_leg = False
         self.corner_aligns = 0
         self.prev_rail_x = None
         self.lateral_facing = None
@@ -679,6 +887,7 @@ class LineRouteNavigator:
         """Disable sprint, lock top-down pitch, align yaw onto the white line, and orient forward (`W`)."""
         light = line_light(self.clock_hour_fn(), self.sunrise_h, self.sunset_h)
         set_line_light(light)
+        self.side_view_ok = bool(align_camera)
         ensure_walk_mode(runtime, adapter, runtime.capture())
         if align_camera:
             pitch_to_top_down(runtime, adapter, steps=7, dy_step=200, camera_move_fn=self.camera_move_fn)
@@ -824,7 +1033,21 @@ class LineRouteNavigator:
         if (
             view.rail_x is None
             and not state.corner_here
-            and (view.resume_ahead_px is not None or self.hidden_walks > 0 or self.came_from is not None)
+            and self.side_view_ok
+            and not self.side_viewed_on_leg
+            and self._crown_over_leg()
+            and self._side_view_past_crown(runtime, adapter) is not None
+        ):
+            return "walked"
+        if (
+            view.rail_x is None
+            and not state.corner_here
+            and (
+                view.resume_ahead_px is not None
+                or self.hidden_walks > 0
+                or self.came_from is not None
+                or self._crown_over_leg()
+            )
             and self.hidden_walks < HIDDEN_WALK_MAX
         ):
             self.hidden_walks += 1
@@ -1072,8 +1295,20 @@ class LineRouteNavigator:
             self.grid_steps += 1
             return LineAdvanceOutcome("backed_onto_end")
 
-        if not self.end_confirmed and self.blind_probes < BLIND_PROBE_MAX:
+        under_crown = self._crown_over_leg()
+        if (
+            under_crown
+            and align_camera
+            and not self.side_viewed_on_leg
+            and not self.end_confirmed
+        ):
+            net = self._side_view_past_crown(runtime, adapter)
+            if net is not None:
+                return LineAdvanceOutcome("peek_turned", quarter_turns=net) if net else LineAdvanceOutcome("probed")
+        if not self.end_confirmed and (self.blind_probes < BLIND_PROBE_MAX or under_crown):
             self.blind_probes += 1
+            if under_crown and self.blind_probes > BLIND_PROBE_MAX:
+                self.hidden_walks += 1  # Bounded by `HIDDEN_WALK_MAX` like any walk on under a crown.
             self.grid_steps += 1
             self._walk(runtime, adapter, "forward", END_PROBE_S)
             self.pending_progress_px += self.fwd_speed * max(0.0, END_PROBE_S - dead_s) + WALK_GLIDE_PX
@@ -1088,6 +1323,9 @@ class LineRouteNavigator:
             ):
                 self._back_onto_end(runtime, adapter, after)
                 runtime.log("白线在此结束：多走一步脚下已没有线，退回到最后一格。", detail=True)
+            elif after.rail_x is None and self._crown_over_leg():
+                # The line ran on under a crown, not to an end: the next frame walks on under it.
+                runtime.log("白线钻进树冠下，继续往前走找线。", detail=True)
             elif after.rail_x is None:
                 self._walk(runtime, adapter, "backward", BACKWARD_TURN_S + max(0.0, END_PROBE_S - dead_s))
                 self.pending_progress_px -= self.fwd_speed * max(0.0, END_PROBE_S - dead_s)

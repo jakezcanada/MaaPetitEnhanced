@@ -62,6 +62,7 @@ from maapetit.agent.tree_chopping_vision import (
     CENTER_PATH_MIN_RATIO,
     DEFAULT_TILE_PRESET_NAME,
     DIR_TO_KEY_NAME,
+    GRID_STEP_X,
     ForwardChopTile,
     ForwardView,
     PLAYER_TILE_CENTER_XY,
@@ -528,6 +529,21 @@ def _parse_chop_hold_s(value: object) -> float:
     return min(MAX_CHOP_HOLD_S, max(MIN_CHOP_HOLD_S, seconds))
 
 
+# White-line route: every chopping spot is two tiles of 原始沙土路 deep (rows `yysyy`, trunks three tiles out).
+# The step always goes out to the outer tile, whatever part of the spot shows: the crowns over the outer tile
+# left only the inner half visible on the left (12-13 18:12 run), and a step sized to that stopped ~50 px out,
+# short of the trunk, so each left tree read as "no tree".
+LINE_SPOT_TILES: int = 2
+
+
+def _parse_spot_tiles(value: Any) -> int:
+    """Chopping-spot depth in tiles: `1` or `2` (default `LINE_SPOT_TILES`)."""
+    try:
+        return 2 if int(value) >= 2 else 1
+    except (TypeError, ValueError):
+        return LINE_SPOT_TILES
+
+
 def chop_plan_zh(chop_hits: int, chop_interval_s: float, chop_hold_s: float) -> str:
     """How each tree is swung at, for the start log line."""
     if chop_hold_s > 0.0:
@@ -874,9 +890,7 @@ def _execute_chop_and_pickup(
     if chop_hold_s > 0.0:
         held_outcome, eaten_held = _hold_chop(
             runtime, adapter, vision, food_vision, dialogue_detector,
-            hold_s=float(chop_hold_s), face_key=face_key, auto_eat=auto_eat, empty_tile_probe=empty_tile_probe,
-            reface_s=face_seconds if face_seconds is not None else 0.075,
-            reface_wait_s=0.14 if face_wait_s is None else face_wait_s,
+            hold_s=float(chop_hold_s), auto_eat=auto_eat, empty_tile_probe=empty_tile_probe,
         )
         eaten_total += eaten_held
         if held_outcome is not None:
@@ -927,8 +941,8 @@ def _execute_chop_and_pickup(
             if after_eat is not None and vision.axe_action_ready and not vision.is_axe_equipped(after_eat, runtime=runtime):
                 if not ensure_axe_equipped(runtime, adapter, vision, frame=after_eat):
                     return ("axe_lost", eaten_total, tree_dir)
-            _hold_binding_timed(adapter, face_key, 0.075)
-            runtime.sleep(0.14)
+            # Eating changes neither position nor facing: no movement key here (a re-face tap walked the
+            # character into the trunk, a back-and-forth pair turned it around; live 12-13 runs).
             continue
 
         # Tap to tap: the capture and stamina check above come out of the interval instead of adding to it.
@@ -1002,16 +1016,13 @@ def _hold_chop(
     dialogue_detector: DialogueDetector | None,
     *,
     hold_s: float,
-    face_key: str,
     auto_eat: bool,
     empty_tile_probe: Callable[[Frame], bool] | None,
-    reface_s: float = 0.075,
-    reface_wait_s: float = 0.14,
 ) -> tuple[str | None, int]:
     """Hold the attack button for `hold_s` in total. Returns `(stop_outcome or None, food eaten)`.
 
     Time is counted in `adapter.wait` chunks (the hold itself), so checks between chunks never stretch it.
-    Out of stamina mid-hold: let go, eat, face the tree again and hold for what was left plus one swing (the
+    Out of stamina mid-hold: let go, eat, and hold again (no movement key) for what was left plus one swing (the
     swing the stamina ran out on may not have landed), never longer than `hold_s`.
     """
     eaten = 0
@@ -1072,8 +1083,7 @@ def _hold_chop(
         if after_eat is not None and vision.axe_action_ready and not vision.is_axe_equipped(after_eat, runtime=runtime):
             if not ensure_axe_equipped(runtime, adapter, vision, frame=after_eat):
                 return ("axe_lost", eaten)
-        _hold_binding_timed(adapter, face_key, reface_s)
-        runtime.sleep(reface_wait_s)
+        # Eating changes neither position nor facing: hold the attack button again, no movement key.
         remaining = min(float(hold_s), remaining - held + SWING_S)
     if runtime.stopped:
         return ("stopped", eaten)
@@ -1113,6 +1123,26 @@ SPUR_STEP_MARGIN_S: float = 0.04
 SPUR_STEP_MIN_S: float = 0.12
 SPUR_STEP_MAX_S: float = 0.70
 SPUR_STEP_SETTLE_S: float = 0.12
+# A chopping spot `n` tiles deep (`spot_tiles`, trunk `n + 1` tiles out): the step goes `n - 1` tiles further
+# out (feet ~`SPUR_TILE_OFFSET_PX + (n - 1) * GRID_STEP_X` off the road), and the walk back takes that much
+# longer. The trunk still stops any overshoot.
+SPUR_DEEP_STEP_MAX_S: float = 0.95
+# Live 12-13 18:2x run: steps that ended 143-149 px off the road stood on the outer tile; 185-201 px (a
+# 0.64-0.66 s hold, or a top-up tap after 143 px) ran into the trunk and slid the character aside. Aim for
+# ~150 px and top up only a step that clearly fell short.
+SPUR_DEEP_TARGET_OFF_PX: float = 150.0
+SPUR_DEEP_ON_TILE_MIN_PX: float = 115.0
+# The other side of the same row, right after the walk back to the line: that walk already turned the
+# character toward it, so the step starts at full pace (live 12-13 18:3x run: from the line 0.46-0.49 s went
+# 85-93 px; already facing, 0.49-0.54 s went 190-195 px, into the trunk). Hold that step this much shorter.
+SPUR_DEEP_FACING_SAVE_S: float = 0.15
+# The first side of a row (stepping off the line, not already facing that way) also stood a little too
+# close to the trunk (live 12-13 run: ~0.46 s to ~90 px, then a ~0.18 s top-up to 137-146 px). Hold the
+# keys this much less in all: aim that many seconds of walking short, so the step and its top-up together
+# come out shorter (shortening only the first hold would just lengthen the top-up).
+SPUR_DEEP_FIRST_SAVE_S: float = 0.05
+SPUR_DEEP_RECENTER_TAP_S: float = 0.60
+SPUR_DEEP_MEMORY_DX_SLACK_PX: float = 100.0
 # A task tile with no tree beside it: nothing stops the axe swing, which carries the character on past the tile
 # (12-11 tester run: 78 px off the road column after the step, 106-125 px after the first swing, out of the road
 # window after the second; the loop then took the tile it had just "chopped" for a new one on the far side).
@@ -1132,6 +1162,7 @@ SETTLE_STILL_PX: float = 4.0
 # ~10 px). A closed loop on that oscillated D -> A -> A -> D after every chop. So: no standing pulse
 # below `RECENTER_MIN_OFFSET_PX` (the walking trim fixes those for free) and never a reversal tap.
 RECENTER_MIN_OFFSET_PX: float = 45.0
+RECENTER_MAX_TAP_S: float = 0.25
 STAND_LATERAL_GLIDE_PX: float = 25.0
 STAND_LATERAL_PX_PER_S: float = 300.0
 # The loop frame after a walk step is taken mid-glide: the feet still slide ~20 px further, so aim the
@@ -1193,10 +1224,20 @@ class _ChopMemory:
     pred_dy: float
 
 
+def memory_err(ddx: float, ddy: float, dx_slack_px: float = 0.0) -> float:
+    """Distance (px) between a remembered tile and a live one; `dx_slack_px` of sideways jitter is free.
+
+    A deep chopping spot (`spot_tiles` 2) reads as its whole patch, or only its inner or outer half when a
+    crown or the sprite covers the rest: its center moves up to a tile sideways, never along the road.
+    """
+    return math.hypot(max(0.0, abs(ddx) - float(dx_slack_px)), ddy)
+
+
 def _track_chop_memories(
     memories: list[_ChopMemory],
     tiles: list[ForwardChopTile],
     progress_px: float,
+    dx_slack_px: float = 0.0,
 ) -> list[ForwardChopTile]:
     """Re-anchor every chopped-tile memory onto its live tile and return only never-chopped tiles.
 
@@ -1213,7 +1254,7 @@ def _track_chop_memories(
         for idx, tile in enumerate(tiles):
             if idx in absorbed:
                 continue
-            err = math.hypot(tile.dx - expect_dx, tile.dy - expect_dy)
+            err = memory_err(tile.dx - expect_dx, tile.dy - expect_dy, dx_slack_px)
             if err <= best_err:
                 best_idx, best_err = idx, err
         if best_idx is not None:
@@ -1350,6 +1391,7 @@ def _recenter_on_rail(
     first_turn_s: float = 0.0,
     log_tag: str | None = None,
     observe: RouteObserver | None = None,
+    max_tap_s: float = RECENTER_MAX_TAP_S,
 ) -> tuple[float | None, str | None]:
     """Bring the feet back next to the road column only when clearly off it, with coarse standing taps.
 
@@ -1381,7 +1423,7 @@ def _recenter_on_rail(
         turn = float(first_turn_s) if first_right is None else 0.0
         first_right = rdx > 0.0
         key = "right" if first_right else "left"
-        dur = turn + max(0.05, min(0.25, (abs(rdx) - STAND_LATERAL_GLIDE_PX) / STAND_LATERAL_PX_PER_S))
+        dur = turn + max(0.05, min(float(max_tap_s), (abs(rdx) - STAND_LATERAL_GLIDE_PX) / STAND_LATERAL_PX_PER_S))
         _hold_binding_timed(adapter, key, dur)
         trail.append(f"{'D' if first_right else 'A'}{dur:.2f}")
         runtime.sleep(0.10)
@@ -1485,6 +1527,7 @@ def _locate_chopped_tile(
     expect_dx: float,
     expect_dy: float,
     observe: RouteObserver | None = None,
+    dx_slack_px: float = 0.0,
 ) -> ForwardChopTile | None:
     """Find the just-chopped tile live on screen, after the character is back on the road.
 
@@ -1500,7 +1543,7 @@ def _locate_chopped_tile(
     best: ForwardChopTile | None = None
     best_err = CHOP_MEMORY_ANCHOR_PX
     for tile in view.tiles:
-        err = math.hypot(tile.dx - expect_dx, tile.dy - expect_dy)
+        err = memory_err(tile.dx - expect_dx, tile.dy - expect_dy, dx_slack_px)
         if err <= best_err:
             best, best_err = tile, err
     return best
@@ -1548,6 +1591,7 @@ def _execute_side_spur_chop_transaction(
     refresh_first: bool = False,
     facing_side: str | None = None,
     observe: RouteObserver | None = None,
+    spot_tiles: int = 1,
 ) -> tuple[str, int, float, float]:
     """Side-spur transaction ("进站挥斧"): align the row (`y`) -> step onto the task tile toward the trunk
     (`A`/`D`) -> chop + hold `F`. The caller walks back onto the road afterwards.
@@ -1615,9 +1659,25 @@ def _execute_side_spur_chop_transaction(
     key = DIR_TO_KEY_NAME[side]
     key_zh = "A" if side == "west" else "D"
     turn = REVERSE_TURN_S if facing_side in ("west", "east") and facing_side != side else 0.0
-    dur = turn + max(0.0, abs(tile.dx) - STAND_LATERAL_GLIDE_PX) / STAND_LATERAL_PX_PER_S + SPUR_STEP_MARGIN_S
-    dur = max(SPUR_STEP_MIN_S, min(SPUR_STEP_MAX_S, dur))
-    step_trail = [f"{key_zh}{dur:.2f}"]
+    deep = max(0, int(spot_tiles) - 1)
+    already_facing = bool(deep) and facing_side == side
+    target_off = SPUR_DEEP_TARGET_OFF_PX if deep else SPUR_TILE_OFFSET_PX
+    if deep and not already_facing:
+        target_off -= SPUR_DEEP_FIRST_SAVE_S * STAND_LATERAL_PX_PER_S
+    on_tile_min = SPUR_DEEP_ON_TILE_MIN_PX if deep else SPUR_ON_TILE_MIN_PX
+    if deep and view.rail_x is not None:
+        # Walk to the outer tile: the detected patch center says little (a crown hides part of it).
+        now_off = (view.rail_x - float(ox)) if side == "west" else (float(ox) - view.rail_x)
+        dist = target_off - now_off
+    elif deep:
+        dist = abs(tile.dx) + deep * 0.5 * float(GRID_STEP_X)
+    else:
+        dist = abs(tile.dx)
+    dur = turn + max(0.0, dist - STAND_LATERAL_GLIDE_PX) / STAND_LATERAL_PX_PER_S + SPUR_STEP_MARGIN_S
+    if already_facing:
+        dur -= SPUR_DEEP_FACING_SAVE_S
+    dur = max(SPUR_STEP_MIN_S, min(SPUR_DEEP_STEP_MAX_S if deep else SPUR_STEP_MAX_S, dur))
+    step_trail = [f"{key_zh}{dur:.2f}{'(已朝向)' if already_facing else ''}"]
     _hold_binding_timed(adapter, key, dur)
     stepped_off: float | None = None
     for attempt in range(2):
@@ -1636,10 +1696,10 @@ def _execute_side_spur_chop_transaction(
         off = (sv.rail_x - float(ox)) if side == "west" else (float(ox) - sv.rail_x)
         stepped_off = off
         step_trail.append(f"离路{off:.0f}px")
-        if off >= SPUR_ON_TILE_MIN_PX or attempt == 1:
+        if off >= on_tile_min or attempt == 1:
             break
-        extra = (SPUR_TILE_OFFSET_PX - off - STAND_LATERAL_GLIDE_PX) / STAND_LATERAL_PX_PER_S + 0.06
-        extra = max(0.06, min(0.25, extra))
+        extra = (target_off - off - STAND_LATERAL_GLIDE_PX) / STAND_LATERAL_PX_PER_S + 0.06
+        extra = max(0.06, min(0.25 * (deep + 1), extra))
         _hold_binding_timed(adapter, key, extra)
         step_trail.append(f"{key_zh}{extra:.2f}")
     runtime.log(f"进站 {key_zh}: 砖 dx {tile.dx:+.0f} dy {tile.dy:+.0f} → {' → '.join(step_trail)}", detail=True)
@@ -1648,7 +1708,7 @@ def _execute_side_spur_chop_transaction(
 
     def _carried_past_tile(frame: Frame) -> bool:
         # Without a trusted on-tile reading (road lost, or found on the wrong side) there is nothing to compare.
-        if stepped_off is None or stepped_off < SPUR_ON_TILE_MIN_PX:
+        if stepped_off is None or stepped_off < on_tile_min:
             return False
         sv = obs(frame)
         if sv.rail_x is None:
@@ -1675,7 +1735,10 @@ def _execute_side_spur_chop_transaction(
         chop_interval_s=chop_interval_s,
         pickup_hold_s=pickup_hold_s,
         auto_eat=auto_eat,
-        empty_tile_probe=_carried_past_tile,
+        # Two-tile spot: the character stands a tile short of the trunk, so each swing lunges it ~20 px
+        # further out with a tree there too (live 12-13 run: 115 -> 137 px on trees that were then left
+        # after one swing). The check only works pressed against the trunk of a one-tile spot.
+        empty_tile_probe=None if deep else _carried_past_tile,
         chop_hold_s=chop_hold_s,
     )
     return (outcome, eaten_delta, chopped_dx, chopped_dy)
@@ -2509,7 +2572,11 @@ class TreeChoppingAction(CustomAction):
                     f"游戏日照设置无效（日出 {params.get('sunrise')!s}，日落 {params.get('sunset')!s}；"
                     "日落要晚于日出，白昼和夜晚都至少 6 小时），按游戏默认日出 07:00、日落 16:00 识别。"
                 )
-            line_kwargs = {"sunrise_h": sunrise, "sunset_h": sunset}
+            line_kwargs = {
+                "sunrise_h": sunrise,
+                "sunset_h": sunset,
+                "spot_tiles": _parse_spot_tiles(params.get("spot_tiles", LINE_SPOT_TILES)),
+            }
         pickup_hold_s = max(0.20, float(params.get("pickup_hold_s", DEFAULT_PICKUP_HOLD_S)))
         walk_step_s = max(0.08, float(params.get("walk_step_s", DEFAULT_WALK_STEP_S)))
         auto_eat = bool(params.get("auto_eat", True))

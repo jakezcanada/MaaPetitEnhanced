@@ -32,6 +32,7 @@ from .tree_chopping_vision import (
     ForwardChopTile,
     build_chop_hud_mask,
     build_player_sprite_mask,
+    camera_vanishing_point,
 )
 
 # --- Line pixels -----------------------------------------------------------------------------------------
@@ -125,6 +126,11 @@ TASK_NIGHT_WARM_S_MAX = 70
 TASK_NIGHT_SHADE_H = (75, 104)
 TASK_NIGHT_SHADE_S_MAX = 55
 TASK_NIGHT_SHADE_V = (42, 96)
+# Sand in a crown's shadow at night with next to no color (12-13 20:30 frame, left spots: S 4-7, V 61-96):
+# its hue is noise, so most of it missed `TASK_NIGHT_SHADE_H` and each spot broke into pieces too small to
+# count. Grey enough, any hue counts. The road soil beside it is darker and more saturated (S ~17, V ~61).
+TASK_NIGHT_GREY_S_MAX = 15
+TASK_NIGHT_GREY_V = (55, 96)
 # A grey plaza or cobbles beside the road read as pale as night sand but cool (blue to lilac: median H 112-150
 # per patch); night sand stays at H 101 or under, dusk sand red to pink (H 165 and over, or under 15). Hue means little on a nearly grey pixel: only pixels this
 # saturated count, and only when they are most of the patch (a grey night tile reads S ~13, hue anywhere).
@@ -142,6 +148,8 @@ TASK_MIN_AREA_PX = 1200
 TASK_MAX_BOX_PX = (130, 100)
 TASK_SIDE_DX = (45.0, 170.0)  # A spur's center sits about one tile (100 px) beside the line.
 TASK_INLINE_DX = 40.0
+SPOT_PIECE_GAP_PX = 40  # Pieces of one deep chopping spot closer than this (px) on one row are one spot.
+SPOT_MIN_ASPECT = 1.0  # A deep spot beside this leg is at least as wide as tall on screen (`_merge_spot_pieces`).
 
 # --- Light through the game's day (server time, UTC+8) ------------------------------------------------
 # Sunrise and sunset are each player's own setting (气象钟 → 日照; a change takes effect the next
@@ -367,6 +375,22 @@ def current_line_light() -> LineLight:
     return _light
 
 
+# How many tiles of 原始沙土路 lie between the road and each trunk (`1` as documented; `2` for a layout such as
+# `yysyy`: a two-tile-wide chopping spot with the trunk three tiles out). A two-tile spot reads as one patch
+# about 2 tiles wide, centered ~1.5 tiles out: wider than one tile and further out than a 1-tile spot.
+_spot_tiles: int = 1
+
+
+def set_spot_tiles(n: int) -> None:
+    """Chopping-spot depth in tiles (`1` or `2`) for every following read."""
+    global _spot_tiles
+    _spot_tiles = max(1, min(2, int(n)))
+
+
+def spot_tiles() -> int:
+    return _spot_tiles
+
+
 @dataclass(frozen=True)
 class LineBranch:
     """A stretch of line leaving the leg sideways: a corner (or a junction) at screen row `oy + dy`."""
@@ -438,7 +462,7 @@ def segment_line_route(frame: Frame) -> tuple[Frame, Frame, Frame]:
 def _line_scene(frame: Frame) -> _LineScene:
     light = _light
     try:
-        key = (frame.shape, frame.dtype.str, zlib.crc32(np.ascontiguousarray(frame)), light)
+        key = (frame.shape, frame.dtype.str, zlib.crc32(np.ascontiguousarray(frame)), light, _spot_tiles)
     except Exception:
         key = None
     if key is not None:
@@ -569,6 +593,7 @@ def _night_sand(hue: Frame, sat: Frame, val: Frame, *, warm: bool = True) -> Mas
         (hue >= TASK_NIGHT_SHADE_H[0]) & (hue <= TASK_NIGHT_SHADE_H[1]) & (sat <= TASK_NIGHT_SHADE_S_MAX)
         & (val >= TASK_NIGHT_SHADE_V[0]) & (val < TASK_NIGHT_SHADE_V[1])
     )
+    m |= (sat <= TASK_NIGHT_GREY_S_MAX) & (val >= TASK_NIGHT_GREY_V[0]) & (val < TASK_NIGHT_GREY_V[1])
     return m
 
 
@@ -633,6 +658,29 @@ def _skew_from_slope(slope: float) -> float:
     foreshorten = float(GRID_STEP_Y) / float(GRID_STEP_X)
     ang4 = 4.0 * math.atan2(1.0 / foreshorten, slope)
     return float(math.degrees(0.25 * math.atan2(math.sin(ang4), math.cos(ang4))))
+
+
+def _skew_from_leg(a: float, slope: float) -> float:
+    """Camera yaw (deg) off a leg running `x = a + slope * (y - oy)` on screen, perspective undone.
+
+    The camera looks down at an angle: a leg straight ahead leans toward the vanishing point
+    (`camera_vanishing_point`) rather than running screen-vertical, and the flat model reads a yawed camera
+    short. Measured on the ground plane instead (same sign as `_skew_from_slope`, which it equals without a
+    vanishing point).
+    """
+    vp = camera_vanishing_point()
+    if vp is None:
+        return _skew_from_slope(slope)
+    ox, oy = PLAYER_TILE_CENTER_XY
+    vx, vy = vp
+    fore = float(GRID_STEP_Y) / float(GRID_STEP_X)
+    pts = []
+    for y in (float(oy) + 150.0, float(oy) - 300.0):
+        x = float(a) + float(slope) * (y - float(oy))
+        k = (float(oy) - vy) / max(y - vy, 1.0)
+        pts.append(((x - vx) * k, (float(oy) - vy) / fore * (k - 1.0)))
+    (x0, y0), (x1, y1) = pts
+    return float(math.degrees(math.atan2(x1 - x0, y1 - y0)))
 
 
 def _fit_leg(points: list[tuple[int, float]], ox: int, oy: int) -> tuple[float, float, int] | None:
@@ -862,7 +910,7 @@ def _observe_line_route(line: Frame, soil: Frame, hsv: Frame, light: LineLight) 
 
     return LineRouteView(
         rail_x=float(leg_x(oy)),
-        skew_deg=_skew_from_slope(b),
+        skew_deg=_skew_from_leg(a, b),
         ahead_px=ahead,
         behind_px=behind,
         branches=branches,
@@ -947,10 +995,13 @@ def _task_tiles(
     soil_sv = _soil_sv_near(hsv, soil, line, leg_x) if light.dusk else None
     mask, windowed = _task_masks(hsv, lighting, light, soil_sv)
     n, labels, stats, cents = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    extra_w = float(GRID_STEP_X) * (_spot_tiles - 1)
+    side_dx_max = TASK_SIDE_DX[1] + extra_w
     out: list[ForwardChopTile] = []
+    rows: list[tuple[int, int]] = []  # Each tile's top and bottom screen row, for `_merge_spot_pieces`.
     for i in range(1, n):
         area = int(stats[i, 4])
-        if area < TASK_MIN_AREA_PX or stats[i, 2] > TASK_MAX_BOX_PX[0] or stats[i, 3] > TASK_MAX_BOX_PX[1]:
+        if area < TASK_MIN_AREA_PX or stats[i, 2] > TASK_MAX_BOX_PX[0] + extra_w or stats[i, 3] > TASK_MAX_BOX_PX[1]:
             continue
         if lighting in ("night", "dusk"):
             bx, by, bw, bh = (int(v) for v in stats[i, :4])
@@ -967,13 +1018,57 @@ def _task_tiles(
         off = cx - x_line
         if abs(off) <= TASK_INLINE_DX:
             side = "ahead" if cy < oy - 0.5 * GRID_STEP_Y else "center"
-        elif TASK_SIDE_DX[0] <= abs(off) <= TASK_SIDE_DX[1]:
+        elif TASK_SIDE_DX[0] <= abs(off) <= side_dx_max:
             side = "west" if off < 0 else "east"
         else:
             continue  # Beside some other stretch of road, not this leg.
         x0 = int(stats[i, 0])
         out.append(ForwardChopTile((cx, cy), cx - float(ox), cy - float(oy), side, area, x0, x0 + int(stats[i, 2])))
+        rows.append((int(stats[i, 1]), int(stats[i, 1]) + int(stats[i, 3])))
+    if _spot_tiles > 1:
+        out = _merge_spot_pieces(out, rows)
     return tuple(sorted(out, key=lambda t: t.dy))
+
+
+def _merge_spot_pieces(tiles: list[ForwardChopTile], rows: list[tuple[int, int]]) -> list[ForwardChopTile]:
+    """One deep chopping spot can read as several pieces (its two tiles, or a trunk/crown across it): join
+    the pieces on the same side of the same row, so the spot is one target and is chopped once.
+
+    A two-tile spot beside this leg runs across the screen: wider than tall once its pieces are joined (live
+    frames 1.1-4.1). One still taller than wide is a spot of the next leg past a corner, seen end-on (12-13
+    20:45 frame at a left turn: 0.65 and 0.76, cut up by cacti), and is dropped.
+    """
+    ox, oy = PLAYER_TILE_CENTER_XY
+    out: list[ForwardChopTile] = []
+    spans: list[tuple[int, int]] = []
+    for t, (y0, y1) in sorted(zip(tiles, rows), key=lambda p: p[0].x0):
+        j = next(
+            (
+                k
+                for k, p in enumerate(out)
+                if t.side in ("west", "east")
+                and t.side == p.side
+                and abs(t.dy - p.dy) <= 0.5 * GRID_STEP_Y
+                and t.x0 - p.x1 <= SPOT_PIECE_GAP_PX
+                and p.x0 - t.x1 <= SPOT_PIECE_GAP_PX
+            ),
+            None,
+        )
+        if j is None:
+            out.append(t)
+            spans.append((y0, y1))
+            continue
+        p = out[j]
+        area = p.area_px + t.area_px
+        cx = (p.center_xy[0] * p.area_px + t.center_xy[0] * t.area_px) / area
+        cy = (p.center_xy[1] * p.area_px + t.center_xy[1] * t.area_px) / area
+        out[j] = ForwardChopTile((cx, cy), cx - float(ox), cy - float(oy), t.side, area, min(p.x0, t.x0), max(p.x1, t.x1))
+        spans[j] = (min(spans[j][0], y0), max(spans[j][1], y1))
+    return [
+        t
+        for t, (y0, y1) in zip(out, spans)
+        if t.side not in ("west", "east") or (t.x1 - t.x0) >= SPOT_MIN_ASPECT * (y1 - y0)
+    ]
 
 
 def _find_branches(visible, leg_x, oy: int, sx0: int, sx1: int, sy0: int, sy1: int) -> tuple[LineBranch, ...]:

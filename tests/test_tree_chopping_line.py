@@ -688,6 +688,44 @@ class LineRouteLoopTests(unittest.TestCase):
         self.assertLessEqual(min(world.wy for _ in [0]), -4.5)
         self.assertTrue(any("按之前看到的位置" in m for m in world.logs), [m for m in world.logs if "拐" in m])
 
+    def test_two_tile_deep_spots_walk_out_two_tiles_and_back_then_chop_the_other_side(self) -> None:
+        # Rows `yysyy` / `bbsbb`: chopping spots two tiles deep on both sides (trunks three tiles out), every
+        # other row bare grass. Each spot reads as one target: walk out to the outer tile, chop, walk back to
+        # the line, chop the other side of the same row, then follow the line on. Live 12-13 18:14 start: the
+        # first row one tile ahead of the start tile read ~170 px wide and was dropped as "not a tile".
+        # The outer left tiles sit under the crowns (live 18:12 run): only the inner half shows there.
+        for rows in ((-1, -5), (-3, -7)):
+            for lighting in ("day", "night"):
+                with self.subTest(rows=rows, lighting=lighting):
+                    cells = _straight(12)
+                    spurs: dict[tuple[int, int], tuple[int, int]] = {}
+                    for y in rows:
+                        for sgn in (-1, 1):
+                            cells[(sgn, y)] = "chop"
+                            cells[(2 * sgn, y)] = "chop"
+                            spurs[(2 * sgn, y)] = (3 * sgn, y)
+                    world = _line_world(
+                        cells, spurs, lighting=lighting, occluded_canopy_cells={(-2, y) for y in rows}
+                    )
+                    records = _install_swing_recorder(world)
+                    with _patched_camera(world):
+                        res = run_tree_chopping_loop(
+                            world, world, self.vision, route_style="line", chop_hits=3, walk_step_s=0.22,
+                            max_grid_steps=200, spot_tiles=2,
+                        )
+                    self._assert_done(res, world, 4, (0, -11))
+                    groups = [records[i] for i in range(0, len(records), 3)]
+                    hit = [(1 if wx > 0 else -1, round(wy)) for wx, wy, _, _ in groups]
+                    self.assertEqual(sorted(hit), sorted((sgn, y) for y in rows for sgn in (-1, 1)), groups)
+                    for wx, wy, _, code in groups:
+                        # Past the inner tile's middle (the first side of a row aims ~30 px short of the second; the
+                        # simulator walks a little slower than the game, so it stands ~1 tile out there).
+                        self.assertGreaterEqual(abs(wx), 0.95, f"swung short of the outer tile at ({wx:.2f},{wy:.2f})")
+                        # Not into the trunk (3 tiles out, solid within 0.85): ~150 px, short of 2.15 tiles.
+                        self.assertLessEqual(abs(wx), 1.8, f"walked into the trunk at ({wx:.2f},{wy:.2f})")
+                        self.assertEqual(code, ord("D") if wx > 0 else ord("A"))
+                    self.assertLessEqual(abs(world.wx), 0.35)
+
     def test_a_pair_tile_hidden_at_the_feet_row_is_still_chopped(self) -> None:
         # Live 12-12 00:37 run: two same-row pairs; on the feet row the east tile of each vanished under its
         # tree's crown (and the sprite) after showing twice on the way, so only the west one was chopped.
@@ -792,6 +830,52 @@ class LineRouteLoopTests(unittest.TestCase):
         self.assertEqual(world.swings, 6)
         self.assertTrue(any("体力不足" in m for m in world.logs), world.logs)
 
+    def test_eating_mid_hold_presses_no_movement_key_before_holding_again(self) -> None:
+        # Eating changes neither position nor facing. Live 12-13 runs: a re-face tap after each eat walked the
+        # character into the trunk of a two-tile spot, and an away-and-back pair turned it around.
+        for spot_tiles, spot_cells, tree in ((1, [(1, -3)], (2, -3)), (2, [(1, -3), (2, -3)], (3, -3))):
+            with self.subTest(spot_tiles=spot_tiles):
+                world = _line_world({**_straight(6), **{c: "chop" for c in spot_cells}}, {spot_cells[-1]: tree})
+                raw_click = world.click_mouse
+                eats: list[int] = []
+                attack_after_eat: list[int] = []
+
+                def _click(button: int, seconds: float = 0.05) -> bool:
+                    ok = raw_click(button, seconds=seconds)
+                    if button == 0 and world.swings == 2 and not eats:
+                        world.toasts_queue.append("没有力气时无法使用工具")
+                    if button == 0 and eats and not attack_after_eat:
+                        attack_after_eat.append(len(world.key_holds))
+                    return ok
+
+                def _fake_safe_eat(runtime, food_vision, frame, **kwargs):
+                    del runtime, food_vision, kwargs
+                    world.toasts_queue.clear()
+                    eats.append(len(world.key_holds))
+                    return (True, 1, frame)
+
+                world.click_mouse = _click  # type: ignore[method-assign]
+                with patch("maapetit.agent.action.tree_chopping.perform_safe_eat", side_effect=_fake_safe_eat):
+                    res = self._run_held(world, auto_eat=True, spot_tiles=spot_tiles)
+                self._assert_done(res, world, 1, (0, -5))
+                self.assertEqual(len(eats), 1)
+                self.assertTrue(attack_after_eat, "never swung again after eating")
+                between = world.key_holds[eats[0] : attack_after_eat[0]]
+                moves = [code for code, _ in between if code in (ord("W"), ord("A"), ord("S"), ord("D"))]
+                self.assertEqual(moves, [], between)
+
+    def test_swing_lunge_on_a_two_tile_spot_is_not_taken_for_a_missing_tree(self) -> None:
+        # Live 12-13 run: a tile short of the trunk each swing lunged the character ~20 px further out (115 ->
+        # 137 px); the empty-spot check took that for "no trunk stopped it" and left the tree after one swing.
+        spurs = {(-2, -3): (-3, -3), (2, -3): (3, -3)}
+        cells = {**_straight(6), **{(x, -3): "chop" for x in (-2, -1, 1, 2)}}
+        # 12 px a swing: two swings clear the old check's 20 px, short of drifting off the line over the hold.
+        world = _line_world(cells, spurs, swing_lunge_cells=0.12)
+        res = self._run_held(world, spot_tiles=2)
+        self._assert_done(res, world, 2, (0, -5))
+        self.assertEqual(world.swings, 8)  # The whole 3.5 s hold at both trees.
+        self.assertFalse(any("没有树" in m for m in world.logs), world.logs)
+
     def test_held_swing_on_a_task_tile_without_a_tree_stops_after_one_swing(self) -> None:
         cells = {**_straight_route(), (1, -2): "chop"}
         world = _line_world(cells, _SPURS, swing_lunge_cells=0.45, trunk_radius_cells=1.4)
@@ -867,7 +951,10 @@ class SunHoursOptionTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         task_cfg = json.loads((root / "tasks" / "TreeChopping.json").read_text(encoding="utf-8"))
         cases = {c["name"]: c for c in task_cfg["option"]["TreeChopping_Route"]["cases"]}
-        self.assertEqual(cases["line"]["option"], ["TreeChopping_SunHours", "TreeChopping_ChopHold", "TreeChopping_AutoEat"])
+        self.assertEqual(
+            cases["line"]["option"],
+            ["TreeChopping_SunHours", "TreeChopping_ChopHold", "TreeChopping_AutoEat"],
+        )
         opt = task_cfg["option"]["TreeChopping_SunHours"]
         defaults = [(i["name"], i["default"]) for i in opt["inputs"]]
         self.assertEqual(defaults, [("sunrise", "07:00"), ("sunset", "16:00")])

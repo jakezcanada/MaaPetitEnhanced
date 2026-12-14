@@ -41,6 +41,7 @@ from maapetit.agent.tree_chopping_line import (
     GAME_DEFAULT_SUNSET_H,
     game_hour_now,
     observe_line_route,
+    set_spot_tiles,
 )
 from maapetit.agent.tree_chopping_vision import (
     PLAYER_TILE_CENTER_XY,
@@ -75,6 +76,7 @@ def _track_seen_tiles(
     fresh: list[ForwardChopTile],
     progress_px: float,
     chopped: list[tc._ChopMemory],
+    dx_slack_px: float = 0.0,
 ) -> None:
     """Move the never-chopped side tiles by the distance walked and re-anchor them on this frame's tiles."""
     match_px = tc.CHOP_MEMORY_MATCH_PX
@@ -86,7 +88,7 @@ def _track_seen_tiles(
         for idx, t in enumerate(fresh):
             if idx in used or t.side != s.side:
                 continue
-            err = math.hypot(t.dx - s.pred_dx, t.dy - s.pred_dy)
+            err = tc.memory_err(t.dx - s.pred_dx, t.dy - s.pred_dy, dx_slack_px)
             if err <= best_err:
                 best, best_err = idx, err
         if best is not None:
@@ -98,7 +100,7 @@ def _track_seen_tiles(
             s.misses += 1
         if s.misses > SEEN_TILE_MAX_MISSES or not -260.0 <= s.pred_dy <= tc.SIDE_READY_BEHIND_DY_PX:
             continue
-        if any(math.hypot(m.pred_dx - s.pred_dx, m.pred_dy - s.pred_dy) <= match_px for m in chopped):
+        if any(tc.memory_err(m.pred_dx - s.pred_dx, m.pred_dy - s.pred_dy, dx_slack_px) <= match_px for m in chopped):
             continue
         kept.append(s)
     for idx, t in enumerate(fresh):
@@ -144,11 +146,16 @@ def run_line_route(
     reconnect_guard: NetworkReconnectGuard | None = None,
     sunrise_h: float = GAME_DEFAULT_SUNRISE_H,
     sunset_h: float = GAME_DEFAULT_SUNSET_H,
+    spot_tiles: int = 1,
 ) -> TreeChoppingResult:
     """Follow the white line from the start tile to the road's end, chopping beside every task tile once.
 
     `sunrise_h` / `sunset_h`: the player's in-game daylight setting (气象钟 → 日照, server time).
+    `spot_tiles`: chopping-spot depth in tiles (`2`: a two-tile-wide spot, trunk three tiles out). The
+    character walks out to the outer tile, chops, walks back to the line and then checks the other side.
     """
+    spot_tiles = 2 if int(spot_tiles) >= 2 else 1
+    dx_slack = tc.SPUR_DEEP_MEMORY_DX_SLACK_PX if spot_tiles > 1 else 0.0
     f_vision = (
         FoodVision(
             horizontal_scale_fn=lambda: getattr(runtime, "capture_horizontal_scale", 1.0)
@@ -182,6 +189,7 @@ def run_line_route(
     trees_chopped = 0
     food_eaten = 0
     sampler = CoastalSampleCollector(mode="tree_chopping", controller=runtime.controller)
+    set_spot_tiles(spot_tiles)
 
     try:
         if not ensure_axe_equipped(runtime, adapter, vision):
@@ -292,8 +300,8 @@ def run_line_route(
             if state.rail_shift is not None:
                 if tc._follow_road_shift(memories, list(view.tiles), state.progress_px, state.rail_shift):
                     rail_followed = state.rail_shift
-            fresh_tiles = tc._track_chop_memories(memories, list(view.tiles), state.progress_px)
-            _track_seen_tiles(seen_tiles, fresh_tiles, state.progress_px, memories)
+            fresh_tiles = tc._track_chop_memories(memories, list(view.tiles), state.progress_px, dx_slack)
+            _track_seen_tiles(seen_tiles, fresh_tiles, state.progress_px, memories, dx_slack)
 
             loop_idx += 1
             tc._save_trace_step(loop_idx, frame)
@@ -371,6 +379,7 @@ def run_line_route(
                     refresh_first=state.chain_before >= 1,
                     facing_side=None if state.chain_before >= 1 else nav.lateral_facing,
                     observe=_observe,
+                    spot_tiles=spot_tiles,
                 )
                 food_eaten += eaten_spur
                 if outcome == "no_stamina":
@@ -389,16 +398,19 @@ def run_line_route(
                     first_turn_s=tc.REVERSE_TURN_S,
                     log_tag="砍树后",
                     observe=_observe,
+                    max_tap_s=tc.SPUR_DEEP_RECENTER_TAP_S if spot_tiles > 1 else tc.RECENTER_MAX_TAP_S,
                 )
                 nav.lateral_facing = moved_side
                 rail_shift = final_rail - view.rail_x if final_rail is not None and view.rail_x is not None else 0.0
                 live_tile = tc._locate_chopped_tile(
-                    runtime, None, None, chopped_dx + rail_shift, chopped_dy, observe=_observe
+                    runtime, None, None, chopped_dx + rail_shift, chopped_dy, observe=_observe, dx_slack_px=dx_slack
                 )
                 if live_tile is not None:
                     shift_dy = live_tile.dy - ready_tile.dy
-                    tc._shift_chop_memories(memories, live_tile.dx - ready_tile.dx, shift_dy)
-                    tc._shift_chop_memories(seen_tiles, live_tile.dx - ready_tile.dx, shift_dy)
+                    # A deep spot's center jitters sideways with what covers it: the road moved by `rail_shift`.
+                    shift_dx = rail_shift if spot_tiles > 1 else live_tile.dx - ready_tile.dx
+                    tc._shift_chop_memories(memories, shift_dx, shift_dy)
+                    tc._shift_chop_memories(seen_tiles, shift_dx, shift_dy)
                     memories.append(tc._ChopMemory(pred_dx=live_tile.dx, pred_dy=live_tile.dy))
                 else:
                     shift_dy = chopped_dy - ready_tile.dy
@@ -409,7 +421,7 @@ def run_line_route(
                 seen_tiles[:] = [
                     s
                     for s in seen_tiles
-                    if math.hypot(s.pred_dx - last.pred_dx, s.pred_dy - last.pred_dy) > tc.CHOP_MEMORY_MATCH_PX
+                    if tc.memory_err(s.pred_dx - last.pred_dx, s.pred_dy - last.pred_dy, dx_slack) > tc.CHOP_MEMORY_MATCH_PX
                 ]
                 if nav.end_dy is not None:
                     nav.end_dy = float(nav.end_dy + shift_dy)
@@ -464,5 +476,6 @@ def run_line_route(
             tc._log_stopped_summary(runtime, trees_chopped)
         raise
     finally:
+        set_spot_tiles(1)
         nav.close()
         adapter.release()

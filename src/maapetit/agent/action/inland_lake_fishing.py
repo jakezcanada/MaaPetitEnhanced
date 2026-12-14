@@ -122,14 +122,20 @@ from maapetit.agent.inland_fishing_vision import (
 from maapetit.agent.navigation.beacon_nav import SPRINT_GLOW_ROI, VK_LSHIFT, _is_sprinting
 from maapetit.agent.navigation.controller import ForegroundInput, relative_camera
 from maapetit.agent.navigation.line_contour import (
+    CORNER_SLOWDOWN_PX,
     LineContour2DPlan,
+    LineFollowDecision,
+    VerticalLineFollower,
+    analyze_white_line_geometry,
     plan_white_line_contour_2d,
     should_white_line_sprint,
     smooth_white_line_turnaround,
     white_line_steer_step,
 )
 from maapetit.agent.navigation.line_route import (
+    YAW_PX_PER_DEG,
     ensure_walk_mode,
+    hold_binding_timed,
     light_zh,
     pitch_to_top_down,
     release_binding,
@@ -157,6 +163,9 @@ from maapetit.agent.tree_chopping_line import (
 )
 
 PATROL_TICK_S: float = 0.12
+CORNER_STOP_SETTLE_S: float = 0.12  # Let the stop glide finish before turning at a bend.
+CORNER_TURN_SETTLE_S: float = 0.15  # Let a standing camera turn land before the next frame.
+POST_CORNER_LOCK_TICKS: int = 8  # Ticks the planner avoids the leg left behind at a bend.
 STEP_UNIT_S: float = 0.24
 FISH_CONFIRM_SETTLE_S: float = 0.12
 FISH_CONFIRM_MATCH_PX: float = 95.0
@@ -554,6 +563,7 @@ class _ContinuousLinePatrol:
         camera_move_fn: Callable[..., object] | None = None,
         sunrise_h: float = GAME_DEFAULT_SUNRISE_H,
         sunset_h: float = GAME_DEFAULT_SUNSET_H,
+        line_follow: bool = True,
     ) -> None:
         self._plan_fn = plan_fn
         self._cam = (lambda *a, **kw: relative_camera(*a, **kw)) if camera_move_fn is None else camera_move_fn
@@ -572,6 +582,14 @@ class _ContinuousLinePatrol:
         self.currently_sprinting: bool = False
         self.pivot_lock_sign: int = 0
         self._pivot_lock_ticks: int = 0
+        # Vertical-line following: rotate until the white line is vertical, then run with no camera input.
+        self.line_follow: bool = bool(line_follow)
+        self.follower = VerticalLineFollower()
+        # Seconds `W` has actually been held (the larger of wall time and requested waits between ticks).
+        self.walk_clock: float = 0.0
+        self._clock_mark: float | None = None
+        self._waited_s: float = 0.0
+        self._post_corner_ticks: int = 0
 
     @property
     def grid_steps(self) -> int:
@@ -590,10 +608,35 @@ class _ContinuousLinePatrol:
         self.walking = True
 
     def stop_walk(self, adapter: ForegroundInput) -> None:
+        # Anything that stops the walk (fish, popups, eating, turns) may move the camera: re-judge the line.
+        self.follower.reset()
+        self._clock_mark = None
+        self._waited_s = 0.0
         if not self.walking:
             return
         release_binding(adapter, adapter.bindings.get("forward"))
         self.walking = False
+
+    def _walk_wait(self, adapter: ForegroundInput, seconds: float) -> None:
+        adapter.wait(seconds, restore=False)
+        self.walk_seconds += seconds
+        if self.walking:
+            self._waited_s += seconds
+
+    def _advance_walk_clock(self, now: float) -> None:
+        if self.walking and self._clock_mark is not None:
+            self.walk_clock += max(0.0, now - self._clock_mark, self._waited_s)
+        self._clock_mark = now if self.walking else None
+        self._waited_s = 0.0
+
+    def _drag_yaw_deg(self, runtime: Runtime, yaw_deg: float) -> None:
+        """Turn the camera by `yaw_deg` (+ = right) in chunks the game takes cleanly."""
+        rem = int(round(yaw_deg * YAW_PX_PER_DEG))
+        while rem != 0 and not runtime.stopped:
+            chunk = max(-260, min(260, rem))
+            self._cam(runtime.controller, chunk, 0)
+            rem -= chunk
+            runtime.sleep(0.055)
 
     def sync_sprint(
         self,
@@ -711,8 +754,17 @@ class _ContinuousLinePatrol:
         has_fish_candidate: bool,
         enable_sprint: bool,
         tick_s: float = PATROL_TICK_S,
-    ) -> tuple[Literal["moved", "pivoted", "turned_around", "route_end", "corner_needs_camera", "line_lost"], float]:
-        """Execute one continuous Pure Pursuit step; returns `(status, approx_forward_px)`."""
+    ) -> tuple[
+        Literal["moved", "pivoted", "cornered", "turned_around", "route_end", "corner_needs_camera", "line_lost"], float
+    ]:
+        """Execute one patrol step; returns `(status, approx_forward_px)`.
+
+        Vertical-line following (`VerticalLineFollower`) runs first: stop and rotate until the white line
+        is vertical on screen, then hold `W` with no camera input; take bends by walking to the vertex,
+        stopping and rotating onto the next leg. Staircases, route ends and frames without usable line
+        geometry use the legacy continuous Pure Pursuit (`white_line_steer_step`).
+        """
+        self._advance_walk_clock(now)
         if plan.at_dead_end:
             self.pivot_lock_sign = 0
             self._pivot_lock_ticks = 0
@@ -752,8 +804,7 @@ class _ContinuousLinePatrol:
             self.sync_sprint(runtime, adapter, frame, now, want=False)
             if self.missing_ticks <= 6:
                 self.start_walk(adapter)
-                adapter.wait(tick_s, restore=False)
-                self.walk_seconds += tick_s
+                self._walk_wait(adapter, tick_s)
                 return ("moved", 26.0)
             self.stop_walk(adapter)
             if align_camera and self.missing_ticks <= 10:
@@ -769,6 +820,28 @@ class _ContinuousLinePatrol:
         self.missing_ticks = 0
         if plan.reach_px >= 120.0:
             self.turnaround_streak = 0
+
+        legacy_pivoting = self.pivot_lock_sign != 0 and self._post_corner_ticks == 0
+        if self.line_follow and not legacy_pivoting:
+            decision = self.follower.decide(
+                analyze_white_line_geometry(plan),
+                road_half_px=plan.road_half_px,
+                walk_clock=self.walk_clock,
+                sprinting=self.currently_sprinting,
+            )
+            if decision.action != "legacy":
+                return self._step_follow(
+                    runtime,
+                    adapter,
+                    frame,
+                    plan,
+                    decision,
+                    now=now,
+                    align_camera=align_camera,
+                    has_fish_candidate=has_fish_candidate,
+                    enable_sprint=enable_sprint,
+                    tick_s=tick_s,
+                )
 
         need_pivot, yaw_dx = white_line_steer_step(plan.bearing_deg, self.last_bearing_deg)
         self.last_bearing_deg = plan.bearing_deg
@@ -821,8 +894,93 @@ class _ContinuousLinePatrol:
         self.sync_sprint(runtime, adapter, frame, now, want=want_sprint)
         if yaw_dx != 0 and align_camera:
             self._cam(runtime.controller, yaw_dx, 0)
-        adapter.wait(tick_s, restore=False)
-        self.walk_seconds += tick_s
+        self._walk_wait(adapter, tick_s)
+        approx_px = 52.0 if self.currently_sprinting else 30.0
+        return ("moved", approx_px)
+
+    def _step_follow(
+        self,
+        runtime: Runtime,
+        adapter: ForegroundInput,
+        frame: Frame,
+        plan: LineContour2DPlan,
+        decision: LineFollowDecision,
+        *,
+        now: float,
+        align_camera: bool,
+        has_fish_candidate: bool,
+        enable_sprint: bool,
+        tick_s: float,
+    ) -> tuple[Literal["moved", "pivoted", "cornered", "corner_needs_camera"], float]:
+        self.last_bearing_deg = plan.bearing_deg
+        if self._post_corner_ticks > 0:
+            self._post_corner_ticks -= 1
+        else:
+            self.pivot_lock_sign = 0
+            self._pivot_lock_ticks = 0
+
+        if decision.action in ("corner", "rotate") and not align_camera:
+            self.stop_walk(adapter)
+            return ("corner_needs_camera", 0.0)
+
+        if decision.action == "rotate":
+            # Stand still and rotate by the measured tilt; the next tick looks again and either
+            # starts running (line vertical) or rotates the small remainder.
+            self.straight_ticks = 0
+            self.sync_sprint(runtime, adapter, frame, now, want=False)
+            self.stop_walk(adapter)
+            self._drag_yaw_deg(runtime, decision.yaw_deg)
+            runtime.sleep(CORNER_TURN_SETTLE_S)
+            return ("pivoted", 0.0)
+
+        if decision.action == "corner":
+            # Walk on to the bend's vertex (it vanishes behind the character), stop on it, and rotate
+            # by the bend angle. The following ticks rotate out whatever tilt is left.
+            self.straight_ticks = 0
+            self.sync_sprint(runtime, adapter, frame, now, want=False)
+            travelled = 0.0
+            if decision.walk_s > 0.0:
+                self.start_walk(adapter)
+                self._walk_wait(adapter, decision.walk_s)
+                travelled = decision.walk_s * self.follower.walk_speed(self.currently_sprinting)
+            self.stop_walk(adapter)
+            runtime.sleep(CORNER_STOP_SETTLE_S)
+            runtime.log(
+                f"白线弯道：直行 {decision.walk_s:.2f}s 到拐点，原地转向 {decision.yaw_deg:+.0f}°。",
+                detail=True,
+            )
+            self._drag_yaw_deg(runtime, decision.yaw_deg)
+            runtime.sleep(CORNER_TURN_SETTLE_S)
+            self.last_bearing_deg = 0.0
+            # The leg just walked now lies beside the feet on the side opposite the turn: steer the
+            # planner's component choice away from it until the character is clear of the bend.
+            self.pivot_lock_sign = -1 if decision.yaw_deg > 0.0 else 1
+            self._pivot_lock_ticks = 0
+            self._post_corner_ticks = POST_CORNER_LOCK_TICKS
+            return ("cornered", travelled)
+
+        # Run: hold `W`, no camera input; sidestep back onto the road if the feet left it.
+        self.start_walk(adapter)
+        if decision.strafe_key is not None and decision.strafe_s > 0.0:
+            hold_binding_timed(adapter, decision.strafe_key, decision.strafe_s)
+            self.walk_seconds += decision.strafe_s
+            self._waited_s += decision.strafe_s
+        straight = decision.reason == "straight"
+        corner_near = decision.bend_px is not None and decision.bend_px <= CORNER_SLOWDOWN_PX
+        if straight and not corner_near and plan.reach_px >= 235.0:
+            self.straight_ticks += 1
+        else:
+            self.straight_ticks = 0
+        want_sprint = (
+            enable_sprint
+            and straight
+            and not corner_near
+            and not has_fish_candidate
+            and plan.reach_px >= (195.0 if self.currently_sprinting else 235.0)
+            and (self.currently_sprinting or self.straight_ticks >= 3)
+        )
+        self.sync_sprint(runtime, adapter, frame, now, want=want_sprint)
+        self._walk_wait(adapter, tick_s)
         approx_px = 52.0 if self.currently_sprinting else 30.0
         return ("moved", approx_px)
 
@@ -1881,6 +2039,8 @@ def run_inland_lake_fishing(
             elif step_status == "turned_around":
                 skip_zones.clear()
                 skip_fish_until = 0.0
+            elif step_status == "cornered":
+                skip_zones.clear()
             elif step_status == "corner_needs_camera":
                 counters.stop_reason = "需要自动转镜头"
                 counters.telemetry_stop_reason = "corner_needs_camera"
