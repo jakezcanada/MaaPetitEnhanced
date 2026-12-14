@@ -40,6 +40,10 @@ from maapetit.agent.protocols import (
 from maapetit.agent.task_control import task_time
 from maapetit.agent.time_budget import timed
 
+# TEMPORARY trial (12-13): bites from the lit rod button only, hook icon ignored, to see how well the
+# button works as a backup. Set back to False for both cues.
+BITE_BUTTON_ONLY = True
+
 FISH_TRACE_PREFIX = "fish_trace_"
 FISH_TRACE_BITE_EVERY_S = 0.4
 FISH_TRACE_BITE_KEEP = 60
@@ -551,7 +555,7 @@ def wait_for_bite(
             trace_at = now_b
             save_fish_trace(f"{trace_tag}_{trace_n % FISH_TRACE_BITE_KEEP:03d}_{now_b - bite_start:04.1f}s", frame)
             trace_n += 1
-        hit = vision.detect_bite(frame)
+        hit = None if BITE_BUTTON_ONLY else vision.detect_bite(frame)
         if hit is None:
             # Newer game builds light the rod button instead of showing the hook icon.
             detect_button = getattr(vision, "detect_bite_button", None)
@@ -934,7 +938,11 @@ def finish_cast_and_reel(
     else:
         bite_hit = bite_res.hit
         runtime.log(
-            f"第 {cast_idx} 竿检测到咬钩图标（scale={bite_hit.scale:.2f}），自动收线。",
+            (
+                f"第 {cast_idx} 竿检测到咬钩（鱼竿按钮亮起 {bite_hit.cc_score:.0%}），自动收线。"
+                if getattr(bite_hit, "source", "icon") == "button"
+                else f"第 {cast_idx} 竿检测到咬钩图标（scale={bite_hit.scale:.2f}），自动收线。"
+            ),
             detail=True,
         )
         dismiss_overlay = make_overlay_dismisser(runtime)

@@ -1041,6 +1041,7 @@ class BiteHit:
     cc_score: float
     sq_score: float
     box: tuple[int, int, int, int]
+    source: str = "icon"  # "icon": golden hook over the bobber; "button": the lit rod button.
 
 
 @dataclass(frozen=True)
@@ -1517,7 +1518,7 @@ class FishingVision:
         if n < BITE_BUTTON_LIT_MIN_PX:
             return None
         frac = n / float(w * h)
-        return BiteHit(scale=1.0, cc_score=frac, sq_score=frac, box=(x, y, w, h))
+        return BiteHit(scale=1.0, cc_score=frac, sq_score=frac, box=(x, y, w, h), source="button")
 
     def detect_bite(self, frame: Frame) -> BiteHit | None:
         """Multi-scale shape + color match for the golden hook bite icon.
