@@ -1119,6 +1119,10 @@ BACKWARD_TURN_S: float = 0.135
 # not move), so a step that ends >= `SPUR_ON_TILE_MIN_PX` out is taken as arrived.
 SPUR_TILE_OFFSET_PX: float = 88.0
 SPUR_ON_TILE_MIN_PX: float = 46.0
+# After the first 进站 step, a reading under this share of the planned distance (or a steep leg) is something
+# else read as the road beside the feet (a trunk): no extra step on it. Normal short first steps read ~65%.
+SPUR_TRUST_MIN_FRAC: float = 0.4
+SPUR_TRUST_MAX_SKEW_DEG: float = 8.0
 SPUR_STEP_MARGIN_S: float = 0.04
 SPUR_STEP_MIN_S: float = 0.12
 SPUR_STEP_MAX_S: float = 0.70
@@ -1694,8 +1698,17 @@ def _execute_side_spur_chop_transaction(
             break
         # Feet offset from the road column toward the tree; ~`SPUR_TILE_OFFSET_PX` on the tile.
         off = (sv.rail_x - float(ox)) if side == "west" else (float(ox) - sv.rail_x)
-        stepped_off = off
         step_trail.append(f"离路{off:.0f}px")
+        skew = getattr(sv, "skew_deg", None)
+        if attempt == 0 and (
+            off < SPUR_TRUST_MIN_FRAC * dist or (skew is not None and abs(float(skew)) > SPUR_TRUST_MAX_SKEW_DEG)
+        ):
+            # A full first step that reads as barely off the road found something else as the road beside
+            # the feet (12-14 14:42: a trunk, A0.51 read 24 px, the extra step went past the tile and the
+            # tree was chopped from its far side). Stay put rather than step on.
+            step_trail.append("读数不可信，不再补步")
+            break
+        stepped_off = off
         if off >= on_tile_min or attempt == 1:
             break
         extra = (target_off - off - STAND_LATERAL_GLIDE_PX) / STAND_LATERAL_PX_PER_S + 0.06
