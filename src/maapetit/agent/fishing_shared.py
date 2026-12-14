@@ -40,9 +40,9 @@ from maapetit.agent.protocols import (
 from maapetit.agent.task_control import task_time
 from maapetit.agent.time_budget import timed
 
-# TEMPORARY trial (12-13): bites from the lit rod button only, hook icon ignored, to see how well the
-# button works as a backup. Set back to False for both cues.
-BITE_BUTTON_ONLY = True
+# Trial switch: True ignores the hook icon and uses only the lit rod button.
+# Normal mode (False) checks the icon first, then the button as a backup.
+BITE_BUTTON_ONLY = False
 
 FISH_TRACE_PREFIX = "fish_trace_"
 FISH_TRACE_BITE_EVERY_S = 0.4
