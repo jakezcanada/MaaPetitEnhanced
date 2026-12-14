@@ -51,7 +51,7 @@ LINE_DUSK_BLUE_V_MIN = 110
 # Thin: at least this much brighter than the darkest-bright surroundings (white top-hat) over a window wider
 # than the line (~20 px across in the top-down view) but narrower than a road tile.
 LINE_TOPHAT_KERNEL_PX = 41
-LINE_TOPHAT_MIN = 60
+LINE_TOPHAT_MIN = 40  # 12-14 14:14: a hazy line read V ~178 on soil V ~130 (+48).
 # 耕种土路: dark and unsaturated at night (12-11 21:04 run: V 25-64, S 0-54), brown (H 10-20) by day. Grass
 # (teal / yellow-green) is neither. The lavender beach sand is unsaturated too but far brighter at night
 # (V 140-161) and purple (H 131-143), so neither rule takes it: read as soil, it let the white-and-blue deck
@@ -180,6 +180,8 @@ SUN_SOIL_V = (128.0, 74.0)
 # ginkgo leaves (H 22-28) and sand (S <= 147, H 19-21) are as bright.
 SOIL_SUNLIT_H = (12, 20)
 SOIL_SUNLIT_S_MIN = 150
+SUNLIT_SEEN_V_MAX = 200  # Sunlit soil read from the frame itself (see `_segment_line_route_uncached`).
+SUNLIT_SEEN_MIN_PX = 4000
 # Sand dims toward sunrise and sunset (the tile route's sunset tan read V 88-188): below `SUN_FULL` its floor
 # slides from `TASK_DAY_V_MIN` down to `TASK_TWILIGHT_V_MIN` at the horizon.
 SUN_FULL = 0.75
@@ -542,6 +544,18 @@ def _segment_line_route_uncached(frame: Frame, light: LineLight) -> tuple[Frame,
             & (hue >= SOIL_SUNLIT_H[0])
             & (hue <= SOIL_SUNLIT_H[1])
         )
+    if light.soil_brown_v_max < SUNLIT_SEEN_V_MAX:
+        # The clock can say no sun while the game shows full sun (12-14 14:11: soil V ~185, server 03:10 with
+        # sunrise set at 07:00): trust the frame when it shows plenty of sunlit soil.
+        sunlit = (
+            (val > light.soil_brown_v_max)
+            & (val <= SUNLIT_SEEN_V_MAX)
+            & (sat >= SOIL_SUNLIT_S_MIN)
+            & (hue >= SOIL_SUNLIT_H[0])
+            & (hue <= SOIL_SUNLIT_H[1])
+        )
+        if int(np.count_nonzero(sunlit)) >= SUNLIT_SEEN_MIN_PX:
+            brown_soil |= sunlit
     soil = (dark_soil | brown_soil).astype(np.uint8)
     k = LINE_FLANK_PX
     left = cv2.dilate(soil, np.ones((1, k), np.uint8), anchor=(k - 1, 0))
