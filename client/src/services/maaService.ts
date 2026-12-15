@@ -83,6 +83,7 @@ function syncMaaVersionToStore(version: string): void {
 
 /** MaaFramework 回调事件载荷 */
 export interface MaaCallbackEvent {
+  instance_id?: string;
   /** 消息类型，如 "Resource.Loading.Succeeded", "Controller.Action.Succeeded", "Tasker.Task.Succeeded" */
   message: string;
   /** 详细数据 JSON 字符串 */
@@ -481,15 +482,13 @@ export const maaService = {
    * 停止任务
    * @param instanceId 实例 ID
    */
-  async stopTask(instanceId: string): Promise<void> {
-    log.info('停止任务, 实例:', instanceId);
-    if (!isTauri()) {
-      await apiPost(`/maa/instances/${instanceId}/tasks/stop`);
-      log.info('停止任务请求已发送 (HTTP)');
-      return;
-    }
-    await invoke('maa_stop_task', { instanceId });
-    log.info('停止任务请求已发送');
+  async stopTask(instanceId: string, stopToken?: string): Promise<string | null> {
+    if (isTauri()) return invoke<string | null>('maa_stop_task', { instanceId, stopToken });
+    const query = stopToken ? '?stop_token=' + encodeURIComponent(stopToken) : '';
+    const result = await apiPost<{ ok: boolean; stopToken?: string }>(
+      '/maa/instances/' + instanceId + '/tasks/stop' + query,
+    );
+    return result.ok ? result.stopToken ?? null : null;
   },
 
   /**
@@ -658,6 +657,8 @@ export const maaService = {
         entries: tasks.map(task => task.entry),
       }),
     };
+    const powerOption = useAppStore.getState().globalOptionValues?.TaskKeepAwake;
+    const keepAwake = powerOption?.type === 'select' ? powerOption.caseName : 'System';
     log.info('启动任务, 实例:', instanceId, ', 任务数:', tasks.length, ', cwd:', cwd || '.');
     tasks.forEach((task, i) => {
       if (task.entry === 'MXU_LAUNCH' || task.entry === 'MXU_WEBHOOK') {
@@ -690,6 +691,7 @@ export const maaService = {
           tcp_compat_mode: tcpCompatMode || false,
           pi_envs: agentConfigs && agentConfigs.length > 0 && piEnvs ? piEnvs : null,
           controller_info: controllerInfo ?? null,
+          keep_awake: keepAwake,
         },
       );
       log.info('任务已提交 (HTTP), taskIds:', result.taskIds);
@@ -704,6 +706,7 @@ export const maaService = {
       tcpCompatMode: tcpCompatMode || false,
       piEnvs: hasAgent && piEnvs ? piEnvs : null,
       controllerInfo: controllerInfo ?? null,
+      keepAwake,
     });
     log.info('任务已提交, taskIds:', taskIds);
     return taskIds;
@@ -714,15 +717,13 @@ export const maaService = {
    * 停止 Agent 并断开连接
    * @param instanceId 实例 ID
    */
-  async stopAgent(instanceId: string): Promise<void> {
-    log.info('停止 Agent, 实例:', instanceId);
-    if (!isTauri()) {
-      await apiPost(`/maa/instances/${instanceId}/agent/stop`, {});
-      log.info('停止 Agent 成功 (HTTP)');
-      return;
-    }
-    await invoke('maa_stop_agent', { instanceId });
-    log.info('停止 Agent 成功');
+  async stopAgent(instanceId: string, stopToken: string): Promise<boolean> {
+    if (isTauri()) return invoke<boolean>('maa_stop_agent', { instanceId, stopToken });
+    const result = await apiPost<{ ok: boolean }>(
+      '/maa/instances/' + instanceId + '/agent/stop?stop_token=' + encodeURIComponent(stopToken),
+      {},
+    );
+    return result.ok;
   },
 
   /**
@@ -738,30 +739,30 @@ export const maaService = {
    * - Node.Action.Starting/Succeeded/Failed - 节点动作状态
    */
   async onCallback(
-    callback: (message: string, details: MaaCallbackDetails) => void,
+    callback: (message: string, details: MaaCallbackDetails, instanceId?: string) => void,
   ): Promise<UnlistenFn> {
     if (!isTauri()) {
       // 浏览器环境：通过 WebSocket 接收 maa-callback 事件
-      return wsService.onMaaCallback((message, details) => {
+      return wsService.onMaaCallback((message, details, instanceId) => {
         try {
           const parsedDetails = JSON.parse(details) as MaaCallbackDetails;
-          callback(message, parsedDetails);
+          callback(message, parsedDetails, instanceId);
         } catch {
           log.warn('Failed to parse WS callback details:', details);
-          callback(message, {});
+          callback(message, {}, instanceId);
         }
       });
     }
 
     return await listen<MaaCallbackEvent>('maa-callback', (event) => {
-      const { message, details } = event.payload;
+      const { message, details, instance_id: instanceId } = event.payload;
 
       try {
         const parsedDetails = JSON.parse(details) as MaaCallbackDetails;
-        callback(message, parsedDetails);
+        callback(message, parsedDetails, instanceId);
       } catch {
         log.warn('Failed to parse callback details:', details);
-        callback(message, {});
+        callback(message, {}, instanceId);
       }
     });
   },

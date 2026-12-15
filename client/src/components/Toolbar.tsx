@@ -21,9 +21,11 @@ import {
   isTaskCompatible,
 } from '@/stores/helpers';
 import { maaService } from '@/services/maaService';
+import { beginTaskStart, reconcileStartError, registerSubmittedTaskNames } from '@/services/taskRuntimeSync';
 import { syncDisplayProfile } from '@/services/displayProfileService';
 import { buildTaskOptionSummary } from '@/services/telemetryService';
 import { collectPasswordPlaintextsFromRunnableTasks } from '@/utils/passwordOptionValues';
+import { findLockedRunBlocker } from '@/utils/lockedSecrets';
 import clsx from 'clsx';
 import {
   loggers,
@@ -61,6 +63,7 @@ import { PermissionModal } from './toolbar/PermissionModal';
 import { PreflightDialog } from './PreflightDialog';
 import { preflightIssues, type PreflightIssue } from '@/utils/preflight';
 import { ScheduleButton } from './toolbar/ScheduleButton';
+import { MinimapToolbarButtons } from './MinimapToolbarButtons';
 import {
   startGlobalCallbackListener,
   waitForResResult,
@@ -174,7 +177,6 @@ export function Toolbar({
     basePath,
     instanceConnectionStatus,
     instanceResourceLoaded,
-    setInstanceCurrentTaskId,
     setInstanceTaskStatus,
     setInstanceConnectionStatus,
     setInstanceResourceLoaded,
@@ -183,12 +185,10 @@ export function Toolbar({
     // 定时执行状态
     scheduleExecutions,
     setScheduleExecution,
-    clearScheduleExecution,
     // 回调 ID 映射
     registerCtrlIdName,
     registerResIdName,
     registerResBatch,
-    registerTaskIdName,
     registerEntryTaskName,
     // 日志
     addLog,
@@ -218,7 +218,6 @@ export function Toolbar({
       basePath: state.basePath,
       instanceConnectionStatus: state.instanceConnectionStatus,
       instanceResourceLoaded: state.instanceResourceLoaded,
-      setInstanceCurrentTaskId: state.setInstanceCurrentTaskId,
       setInstanceTaskStatus: state.setInstanceTaskStatus,
       setInstanceConnectionStatus: state.setInstanceConnectionStatus,
       setInstanceResourceLoaded: state.setInstanceResourceLoaded,
@@ -226,11 +225,9 @@ export function Toolbar({
       selectedResource: state.selectedResource,
       scheduleExecutions: state.scheduleExecutions,
       setScheduleExecution: state.setScheduleExecution,
-      clearScheduleExecution: state.clearScheduleExecution,
       registerCtrlIdName: state.registerCtrlIdName,
       registerResIdName: state.registerResIdName,
       registerResBatch: state.registerResBatch,
-      registerTaskIdName: state.registerTaskIdName,
       registerEntryTaskName: state.registerEntryTaskName,
       addLog: state.addLog,
       setShowAddTaskPanel: state.setShowAddTaskPanel,
@@ -514,6 +511,17 @@ export function Toolbar({
           addLog(targetId, { type: 'error', message });
         }
         return 'failed';
+      }
+
+      const lockedBlocker = findLockedRunBlocker(
+        targetInstance,
+        compatibleTasks,
+        targetInstance.preActions ?? [],
+        useAppStore.getState().lockedSecrets,
+        projectInterface,
+      );
+      if (lockedBlocker) {
+        return failStart(t('config.lockedRunBlocked', { label: lockedBlocker.label }));
       }
 
       const inputViolations = validateInstanceInputOptions(
@@ -1293,7 +1301,7 @@ export function Toolbar({
         onPhaseChange?.('idle');
 
         // 构建可运行任务列表（排除无法找到定义的任务）
-        // 这确保了 taskConfigs、taskIds 和 runnableTasks 的索引对齐
+        // 提交失败的任务不会返回 ID，只有整批成功时才能按下标匹配。
         interface RunnableTask {
           taskName: string;
           selectedTask: (typeof compatibleTasks)[0];
@@ -1336,6 +1344,7 @@ export function Toolbar({
         // 会读取更新后的设置，Agent 侧只读取不再反复回写配置。
         await syncDisplayProfile(targetId);
 
+        const taskNames = new Map<string, string>();
         const taskConfigs: TaskConfig[] = runnableTasks.map(
           ({ selectedTask, taskDef, specialTask }) => {
             const taskDisplayName =
@@ -1344,6 +1353,7 @@ export function Toolbar({
                 ? t(taskDef.label)
                 : resolveI18nText(taskDef.label, translations)) ||
               selectedTask.taskName;
+            taskNames.set(selectedTask.id, taskDisplayName);
             registerEntryTaskName(taskDef.entry, taskDisplayName);
 
             return {
@@ -1381,6 +1391,7 @@ export function Toolbar({
             })
           : undefined;
 
+        beginTaskStart(targetId);
         updateInstance(targetId, { isRunning: true });
         setInstanceTaskStatus(targetId, 'Running');
         setShowAddTaskPanel(false);
@@ -1414,20 +1425,7 @@ export function Toolbar({
           ),
         );
 
-        startedTaskIds.forEach((maaTaskId, index) => {
-          const runnable = runnableTasks[index];
-          if (!runnable) {
-            return;
-          }
-          const { selectedTask, taskDef, specialTask } = runnable;
-          const taskDisplayName =
-            selectedTask.customName ||
-            (specialTask && taskDef.label
-              ? t(taskDef.label)
-              : resolveI18nText(taskDef.label, translations)) ||
-            selectedTask.taskName;
-          registerTaskIdName(maaTaskId, taskDisplayName);
-        });
+        await registerSubmittedTaskNames(targetId, startedTaskIds, taskNames);
 
         log.info(`实例 ${targetInstance.name}: 任务已提交, task_ids:`, startedTaskIds);
 
@@ -1455,36 +1453,18 @@ export function Toolbar({
             type: 'error',
             message: `${t('taskList.autoConnect.startFailed')}: ${localizedErrMsg}`,
           });
-        }
 
-        const failedAgentConfigs = normalizeAgentConfigs(projectInterface?.agent);
-        if (failedAgentConfigs && failedAgentConfigs.length > 0) {
-          if (!cancelled) {
-            for (let i = 0; i < failedAgentConfigs.length; i++) {
-              const agentCfg = failedAgentConfigs[i];
-              const args = agentCfg.child_args?.join(' ') ?? '';
-              const cmd = args ? `${agentCfg.child_exec} ${args}` : agentCfg.child_exec;
-              addLog(targetId, {
-                type: 'warning',
-                message: t('taskList.autoConnect.agentStartParams', {
-                  index: i + 1,
-                  cmd,
-                  cwd: basePath,
-                }),
-              });
-            }
-          }
-          try {
-            await maaService.stopAgent(targetId);
-          } catch {
-            // 忽略停止 agent 的错误
-          }
+          const configs = normalizeAgentConfigs(projectInterface?.agent) ?? [];
+          configs.forEach((agentCfg, index) => {
+            const args = agentCfg.child_args?.join(' ') ?? '';
+            const cmd = args ? `${agentCfg.child_exec} ${args}` : agentCfg.child_exec;
+            addLog(targetId, {
+              type: 'warning',
+              message: t('taskList.autoConnect.agentStartParams', { index: index + 1, cmd, cwd: basePath }),
+            });
+          });
         }
-
-        updateInstance(targetId, { isRunning: false });
-        setInstanceTaskStatus(targetId, cancelled ? null : 'Failed');
-        setInstanceCurrentTaskId(targetId, null);
-        clearScheduleExecution(targetId);
+        await reconcileStartError(targetId, cancelled);
         if (cancelled) {
           lastStartCancelledRef.current = true;
           setIsStopping(false);
@@ -1516,9 +1496,7 @@ export function Toolbar({
       setInstanceResourceLoaded,
       updateInstance,
       setInstanceTaskStatus,
-      setInstanceCurrentTaskId,
       setScheduleExecution,
-      clearScheduleExecution,
       setShowAddTaskPanel,
       addLog,
       t,
@@ -1944,6 +1922,7 @@ export function Toolbar({
 
   const barContent = desktopHeaderMode ? (
     <div className={clsx('inline-flex items-center gap-1.5 md:gap-2 shrink-0', className)}>
+      <MinimapToolbarButtons desktopHeaderMode />
       {!isMobile ? (
         <div ref={scheduleAnchorRef} className="relative">
           <ScheduleButton
@@ -2055,6 +2034,7 @@ export function Toolbar({
 
       {/* 右侧执行按钮组 */}
       <div className="flex items-center gap-1.5 relative shrink-0">
+        <MinimapToolbarButtons />
         {/* 定时执行按钮和状态气泡 */}
         <ScheduleButton
           enabledCount={enabledPolicies.length}

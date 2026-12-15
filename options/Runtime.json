@@ -1,10 +1,12 @@
 {
   "global_option": [
     "FocusLostBehavior",
+    "TaskKeepAwake",
     "GameDisplayProfile",
     "MouseMotionSpeed",
     "DirectMLAcceleration",
-    "NetworkReconnect"
+    "NetworkReconnect",
+    "PlayerPositionCalibration"
   ],
   "setting": [
     {
@@ -12,10 +14,12 @@
       "label": "$setting.runtime_behavior.label",
       "option": [
         "FocusLostBehavior",
+        "TaskKeepAwake",
         "GameDisplayProfile",
         "MouseMotionSpeed",
         "DirectMLAcceleration",
-        "NetworkReconnect"
+        "NetworkReconnect",
+        "PlayerPositionCalibration"
       ],
       "default_expand": true
     }
@@ -60,6 +64,17 @@
             }
           }
         }
+      ]
+    },
+    "TaskKeepAwake": {
+      "type": "select",
+      "label": "$option.TaskKeepAwake.label",
+      "description": "$option.TaskKeepAwake.description",
+      "default_case": "System",
+      "cases": [
+        { "name": "Off", "label": "$option.TaskKeepAwake.case.Off" },
+        { "name": "System", "label": "$option.TaskKeepAwake.case.System" },
+        { "name": "Display", "label": "$option.TaskKeepAwake.case.Display" }
       ]
     },
     "GameDisplayProfile": {
@@ -244,6 +259,36 @@
           }
         }
       }
+    },
+    "PlayerPositionCalibration": {
+      "type": "select",
+      "label": "$option.PlayerPositionCalibration.label",
+      "description": "$option.PlayerPositionCalibration.description",
+      "default_case": "ImageRecognition",
+      "cases": [
+        {
+          "name": "ImageRecognition",
+          "label": "$option.PlayerPositionCalibration.case.ImageRecognition",
+          "pipeline_override": {
+            "MaaPetit_PlayerPositionCalibration": {
+              "custom_action_param": {
+                "mode": "image_recognition"
+              }
+            }
+          }
+        },
+        {
+          "name": "AxisIntersection",
+          "label": "$option.PlayerPositionCalibration.case.AxisIntersection",
+          "pipeline_override": {
+            "MaaPetit_PlayerPositionCalibration": {
+              "custom_action_param": {
+                "mode": "axis_intersection"
+              }
+            }
+          }
+        }
+      ]
     }
   }
 }

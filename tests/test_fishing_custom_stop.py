@@ -136,6 +136,8 @@ class _FakeStatsTracker:
         self.clock = clock
         self.new_catches = 0
         self.finished_kwargs: dict | None = None
+        self.meta = meta
+        self.progress: list[tuple[int, int, int, int]] = []
 
     def record_catch(self, *args, **kwargs) -> None:
         pass
@@ -150,10 +152,10 @@ class _FakeStatsTracker:
         pass
 
     def sync(self, *args, **kwargs) -> None:
-        pass
+        self.snapshot = (kwargs["casts"], kwargs["catches"], kwargs["escaped"], kwargs["timeouts"])
 
     def flush(self, *, force: bool = False) -> None:
-        pass
+        self.progress.append(self.snapshot)
 
     def finish(self, **kwargs) -> None:
         self.finished_kwargs = kwargs
@@ -295,6 +297,7 @@ class CoastalFishingCustomStopTests(unittest.TestCase):
         outcomes: list[str],
         per_outcome_active_s: float = 0.0,
         pause_after_outcome: dict[int, float] | None = None,
+        pitch_calls: list[dict] | None = None,
     ):
         adapter = _FakeAdapter()
         runtime = _FakeRuntime(adapter, clock=clock)
@@ -367,7 +370,11 @@ class CoastalFishingCustomStopTests(unittest.TestCase):
             patch.object(nav_ctrl, "relative_camera", lambda *a, **kw: None),
             patch.object(cf_mod, "task_time", fake_task_time),
             patch.object(fishing_stop, "task_time", fake_task_time),
-            patch.object(cf_mod, "pitch_to_top_down", lambda *a, **kw: None),
+            patch.object(
+                cf_mod,
+                "pitch_to_top_down",
+                (lambda *a, **kw: pitch_calls.append(dict(kw))) if pitch_calls is not None else (lambda *a, **kw: None),
+            ),
             patch.object(action, "_verify_fish_multi_angle", return_value=(fish_shadow, 0)),
             patch.object(action, "_finish_cast_and_reel", side_effect=_fake_finish_cast_and_reel),
             patch.object(cf_mod, "ensure_stamina", return_value=fs_mod.StaminaReady(frame=runtime._frame)),
@@ -376,7 +383,7 @@ class CoastalFishingCustomStopTests(unittest.TestCase):
         with ExitStack() as stack:
             for ctx in patches:
                 stack.enter_context(ctx)
-            argv = SimpleNamespace(custom_action_param=json.dumps(params), node_name="MaaPetit_CoastalFishing")
+            argv = SimpleNamespace(custom_action_param=json.dumps(params), node_name="MaaPetit_CoastalFishing", task_detail=SimpleNamespace(task_id=101))
             result = action.run(SimpleNamespace(), argv)
 
         return result, runtime, adapter, stats_holder[0] if stats_holder else None
@@ -483,6 +490,8 @@ class CoastalFishingCustomStopTests(unittest.TestCase):
             outcomes=["miss", "escaped", "caught"] * 15,
         )
         self.assertTrue(result)
+        self.assertEqual(stats.meta["maa_task_id"], 101)
+        self.assertEqual(stats.progress[:3], [(1, 0, 0, 1), (2, 0, 1, 1), (3, 1, 1, 1)])
         self.assertEqual(stats.finished_kwargs["catches"], 13)
         self.assertGreater(stats.finished_kwargs["casts"], 20)
         self.assertEqual(stats.finished_kwargs["stop_reason"], "已钓够 13 条")
@@ -518,6 +527,20 @@ class CoastalFishingCustomStopTests(unittest.TestCase):
         self.assertEqual(stats.finished_kwargs["status"], "interrupted")
         self.assertEqual(stats.finished_kwargs["stop_reason"], "连续 5 分钟未有鱼获")
         self.assertTrue(any("异常停止：连续 5 分钟未有鱼获" in log for log in runtime.logs))
+
+    def test_unlimited_patrol_reports_failed_coast_search_as_interrupted(self) -> None:
+        with (
+            patch.object(cf_mod.CoastalFishingAction, "_walk_guarded", return_value="stalled"),
+            patch.object(cf_mod.CoastalFishingAction, "_reacquire_lost_coast", return_value=(None, False)),
+        ):
+            result, runtime, _, stats = self._run_coastal(
+                {"auto_recover": False, "no_catch_stop_minutes": 0},
+                clock=_FakeClock(), outcomes=[], lost_coast=True,
+            )
+        self.assertEqual(stats.finished_kwargs["status"], "interrupted")
+        self.assertIn("海岸巡逻安全停止", stats.finished_kwargs["stop_reason"])
+        self.assertIn(stats.finished_kwargs["stop_reason"], runtime.logs)
+        self.assertFalse(result)
 
     def test_repeated_coast_loss_is_bounded_even_without_a_no_catch_timer(self) -> None:
         for minutes in (0, 5):
@@ -734,6 +757,61 @@ class CoastalFishingCustomStopTests(unittest.TestCase):
         self.assertTrue(result)
         self.assertEqual(stats.finished_kwargs["catches"], 2)
         self.assertEqual(stats.finished_kwargs["stop_reason"], "已钓够 2 条")
+
+    def test_coastal_scheduled_footprints_wiring_and_patrol_idle_trigger(self) -> None:
+        import sys
+        from maapetit.agent.claim_assist import HudFootprintsClaimResult
+
+        clock = _FakeClock()
+        seen_calls: list[tuple[str, str, str | None]] = []
+        due_checks = 0
+
+        def _fake_due(state, **_kw):
+            nonlocal due_checks
+            due_checks += 1
+            return due_checks == 1
+
+        def _fake_claim(runtime, frame, vision, state, **kwargs):
+            seen_calls.append((state.mode, state.scheduled_time, kwargs.get("account_key")))
+            if len(seen_calls) == 2:
+                return HudFootprintsClaimResult(
+                    triggered=True, claimed_perm=1, claimed_daily=1, returned_to_hud=True, reason="claimed"
+                )
+            return HudFootprintsClaimResult(triggered=False, reason="not_due")
+
+        orig_make_stats = _FakeStatsTracker
+
+        class _AcctStatsTracker(orig_make_stats):
+            account_key = "CN:888888"
+
+        pitch_calls: list[dict] = []
+        with (
+            patch.object(cf_mod, "CollectionAssistVision", return_value=SimpleNamespace(ready=True, badge_template=None)),
+            patch.object(cf_mod, "is_scheduled_footprints_claim_due", side_effect=_fake_due),
+            patch.object(cf_mod, "maybe_claim_hud_footprints", side_effect=_fake_claim),
+            patch.object(sys.modules[__name__], "_FakeStatsTracker", _AcctStatsTracker),
+        ):
+            result, runtime, _adapter, stats = self._run_coastal(
+                {
+                    "max_catches": 1,
+                    "record_harvest": False,
+                    "auto_claim_footprints": True,
+                    "auto_claim_footprints_mode": "scheduled",
+                    "auto_claim_footprints_time": "05:50",
+                },
+                clock=clock,
+                outcomes=["caught"],
+                pitch_calls=pitch_calls,
+            )
+        self.assertTrue(result)
+        self.assertEqual(stats.finished_kwargs["catches"], 1)
+        # Startup check + patrol idle scheduled trigger both receive scheduled state & detected account key.
+        self.assertGreaterEqual(len(seen_calls), 2)
+        self.assertEqual(seen_calls[0], ("scheduled", "05:50", "CN:888888"))
+        self.assertEqual(seen_calls[1], ("scheduled", "05:50", "CN:888888"))
+        self.assertTrue(any("每日 05:50 定时领足迹" in msg for msg in runtime.logs))
+        # Patrol idle scheduled trigger restores top-down pitch (startup + patrol trigger).
+        self.assertGreaterEqual(len(pitch_calls), 2)
 
 
 class FishingCustomStopSchemaAndMcpTests(unittest.TestCase):

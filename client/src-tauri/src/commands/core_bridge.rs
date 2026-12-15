@@ -16,7 +16,7 @@ use maapetit_core::commands::{
         AggregatorMutateResponse, AggregatorState,
     },
     app_config::{self, AppConfigState, ConfigRecoveryNotice},
-    config_secrets,
+    config_secrets::{OpenConfigResponse, SecretLockStatus},
     credential::{self, CredentialStatus},
     download::{self, GitHubFetchError},
     file_ops::{self, ExportClientContext},
@@ -390,6 +390,7 @@ pub fn maa_run_task(
     selected_task_id: Option<String>,
 ) -> Result<i64, String> {
     info!("maa_run_task called, entry: {}", entry);
+    maapetit_core::commands::config_secrets::reject_sealed_payload(&pipeline_override)?;
     let result = maa_core::run_task_impl(
         events.inner(),
         state.inner(),
@@ -423,9 +424,10 @@ pub fn maa_stop_task(
     events: State<'_, Arc<EventBus>>,
     state: State<'_, Arc<MaaState>>,
     instance_id: String,
-) -> Result<(), String> {
-    let result = maa_core::stop_task_impl(&state, &instance_id);
-    if result.is_ok() {
+    stop_token: Option<String>,
+) -> Result<Option<String>, String> {
+    let result = maa_core::stop_task_impl(&state, &instance_id, stop_token.as_deref());
+    if matches!(&result, Ok(Some(_))) {
         emit_state_changed(&events, &instance_id, "task-stopped");
     }
     result
@@ -438,6 +440,7 @@ pub fn maa_override_pipeline(
     task_id: i64,
     pipeline_override: String,
 ) -> Result<bool, String> {
+    maapetit_core::commands::config_secrets::reject_sealed_payload(&pipeline_override)?;
     maa_core::override_pipeline_impl(&state, &instance_id, task_id, &pipeline_override)
 }
 
@@ -527,8 +530,12 @@ pub async fn maa_start_tasks(
     tcp_compat_mode: bool,
     pi_envs: Option<HashMap<String, String>>,
     reset_state: Option<bool>,
+    keep_awake: Option<String>,
     controller_info: Option<ControllerInfo>,
 ) -> Result<Vec<i64>, String> {
+    for task in &tasks {
+        maapetit_core::commands::config_secrets::reject_sealed_payload(&task.pipeline_override)?;
+    }
     maa_agent::start_tasks_impl(
         events.inner().clone(),
         &state,
@@ -540,6 +547,7 @@ pub async fn maa_start_tasks(
             tcp_compat_mode,
             pi_envs,
             reset_state: reset_state.unwrap_or(true),
+            keep_awake,
             controller_info,
         },
     )
@@ -550,8 +558,9 @@ pub async fn maa_start_tasks(
 pub fn maa_stop_agent(
     state: State<'_, Arc<MaaState>>,
     instance_id: String,
-) -> Result<(), String> {
-    maa_agent::stop_agent_impl(&state, &instance_id)
+    stop_token: Option<String>,
+) -> Result<bool, String> {
+    maa_agent::stop_agent_if_current(&state, &instance_id, stop_token.as_deref())
 }
 
 // ============================================================================
@@ -720,8 +729,15 @@ pub fn clear_instance_logs(
 pub fn open_config_secrets(
     state: State<'_, Arc<AppConfigState>>,
     config: Value,
-) -> Result<Value, String> {
-    state.transform_config(config, config_secrets::Operation::Open)
+) -> Result<OpenConfigResponse, String> {
+    Ok(state.open_config_lenient(config))
+}
+
+#[tauri::command]
+pub fn load_desktop_config(
+    state: State<'_, Arc<AppConfigState>>,
+) -> Result<OpenConfigResponse, String> {
+    state.load_desktop_config()
 }
 
 #[tauri::command]
@@ -920,39 +936,117 @@ pub fn cancel_download(save_path: String) -> Result<(), String> {
 // Notifications
 // ============================================================================
 
+fn check_weixin(window: &tauri::WebviewWindow) -> Result<(), &'static str> {
+    require_weixin_access(window.label(), option_env!("VITE_CLAWBOT_LAB") != Some("1"))
+}
+
+fn require_weixin_access(label: &str, live: bool) -> Result<(), &'static str> {
+    if label != "main" || !live {
+        return Err("仅桌面主窗口可使用微信直连");
+    }
+    Ok(())
+}
+
+fn check_notification_window(window: &tauri::WebviewWindow, configs: &[NotificationConfig]) -> Result<(), &'static str> {
+    if configs.iter().any(|c| c.kind == "clawbotLive") {
+        check_weixin(window)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn weixin_requires_main_window_and_rejects_lab() {
+    assert!(require_weixin_access("main", true).is_ok());
+    assert!(require_weixin_access("main", false).is_err());
+    assert!(require_weixin_access("overlay", true).is_err());
+}
+
+#[tauri::command]
+pub async fn wx_start(
+    window: tauri::WebviewWindow,
+    replace_id: Option<String>,
+) -> Result<Value, &'static str> {
+    check_weixin(&window)?;
+    notification::weixin::start(replace_id).await
+}
+
+#[tauri::command]
+pub async fn wx_poll(window: tauri::WebviewWindow, id: String, pin: Option<String>) -> Result<Value, &'static str> {
+    check_weixin(&window)?;
+    notification::weixin::poll(id, pin).await
+}
+
+#[tauri::command]
+pub async fn wx_confirm(window: tauri::WebviewWindow, id: String) -> Result<Value, &'static str> {
+    check_weixin(&window)?;
+    notification::weixin::confirm(id).await
+}
+
+#[tauri::command]
+pub async fn wx_clear(window: tauri::WebviewWindow, id: String) -> Result<(), &'static str> {
+    check_weixin(&window)?;
+    notification::weixin::clear(id).await
+}
+
+#[tauri::command]
+pub async fn wx_restore(window: tauri::WebviewWindow) -> Result<Value, &'static str> {
+    check_weixin(&window)?;
+    notification::weixin::restore().await
+}
+
+#[tauri::command]
+pub async fn wx_set_automatic(window: tauri::WebviewWindow, id: String, enabled: bool) -> Result<(), &'static str> {
+    check_weixin(&window)?;
+    notification::weixin::set_automatic(id, enabled).await
+}
+
+#[tauri::command]
+pub async fn wx_unlink(window: tauri::WebviewWindow) -> Result<(), &'static str> {
+    check_weixin(&window)?;
+    notification::weixin::unlink().await
+}
+
 #[tauri::command]
 pub async fn send_external_notifications(
+    window: tauri::WebviewWindow,
     configs: Vec<NotificationConfig>,
     title: String,
     content: String,
-) -> Vec<NotificationChannelResult> {
-    notification::send_external_notifications(configs, title, content).await
+) -> Result<Vec<NotificationChannelResult>, &'static str> {
+    check_notification_window(&window, &configs)?;
+    Ok(notification::send_external_notifications(configs, title, content).await)
 }
 
 #[tauri::command]
 pub async fn send_external_notifications_v2(
+    window: tauri::WebviewWindow,
     configs: Vec<NotificationConfig>,
     title: String,
     content: String,
-) -> Vec<ChannelDeliveryResult> {
-    notification::send_external_notifications_v2(configs, title, content).await
+) -> Result<Vec<ChannelDeliveryResult>, &'static str> {
+    check_notification_window(&window, &configs)?;
+    Ok(notification::send_external_notifications_v2(configs, title, content).await)
 }
 
 #[tauri::command]
 pub async fn test_external_notification(
+    window: tauri::WebviewWindow,
     config: NotificationConfig,
     title: String,
     content: String,
 ) -> Result<(), String> {
+    check_notification_window(&window, std::slice::from_ref(&config))?;
     notification::test_external_notification(config, title, content).await
 }
 
 #[tauri::command]
 pub async fn test_external_notification_v2(
+    window: tauri::WebviewWindow,
     config: NotificationConfig,
     locale: Option<String>,
-) -> ChannelDeliveryResult {
-    notification::test_external_notification_v2(config, locale).await
+) -> Result<ChannelDeliveryResult, &'static str> {
+    check_notification_window(&window, std::slice::from_ref(&config))?;
+    Ok(notification::test_external_notification_v2(config, locale).await)
 }
 
 #[tauri::command]
@@ -974,8 +1068,16 @@ pub fn save_desktop_config(
     events: State<'_, Arc<EventBus>>,
     state: State<'_, Arc<AppConfigState>>,
     config: serde_json::Value,
-) -> Result<(), String> {
+) -> Result<SecretLockStatus, String> {
     app_config::save_desktop_config_impl(&events, &state, config)
+}
+
+#[tauri::command]
+pub fn reset_locked_config_secrets(
+    events: State<'_, Arc<EventBus>>,
+    state: State<'_, Arc<AppConfigState>>,
+) -> Result<OpenConfigResponse, String> {
+    app_config::reset_locked_config_secrets_impl(&events, &state)
 }
 
 #[tauri::command]

@@ -35,10 +35,10 @@ from maapetit.agent.fishing_vision import (
 )
 from maapetit.agent import food_vision as food_mod
 from maapetit.agent.game_keys import GameKeys
-from maapetit.agent.food_vision import FoodStatus, VK_Z, perform_safe_eat
+from maapetit.agent.food_vision import FoodStatus, perform_safe_eat
 from maapetit.agent.game_keys import Binding, GameKeys
 from maapetit.agent.game_view import DisplayProfile
-from maapetit.agent.navigation.beacon_nav import MAP_CLOSE_PT, VK_M
+from maapetit.agent.navigation.beacon_nav import MAP_CLOSE_PT, MAP_HEADER_ROI, MAP_TABS_ROI, VK_M, _is_map_open
 from maapetit.agent.navigation.controller import Win32ForegroundInput, swipe_controller
 from maapetit.agent.task_control import TaskStopped
 
@@ -658,6 +658,15 @@ class TestCoastalFishingSafety(unittest.TestCase):
 
         self.assertEqual(release_calls, 2)
 
+    def test_english_map_ocr_respects_header_and_tab_regions(self) -> None:
+        frame = _make_map_overlay_frame()
+        for region, label in ((MAP_HEADER_ROI, "Display Area Load"), (MAP_TABS_ROI, "Facilities")):
+            with self.subTest(label=label):
+                runtime = SimpleNamespace(
+                    find_text=lambda patterns, *, roi, frame: label if roi == region and label in patterns else None,
+                )
+                self.assertTrue(_is_map_open(runtime, frame))
+
     def test_dismiss_stuck_map_overlay_prefers_vk_m_and_rechecks_ocr_before_click(self) -> None:
         map_frame = _make_map_overlay_frame()
         closed_frame = np.full((720, 1280, 3), (80, 120, 160), dtype=np.uint8)
@@ -805,7 +814,7 @@ class TestInputEatAndCompetitionHardening(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(eaten, 0)
         self.assertEqual(latest, "hud_clear")
-        self.assertEqual(keys, [VK_Z])
+        self.assertEqual(keys, ["food"])
 
     def test_fallback_eat_wires_stamina_toast_callback_across_actions(self) -> None:
         rt = _make_stub_runtime(find_text_fn=lambda *a, **kw: SimpleNamespace(text="没有力气"))
@@ -901,7 +910,7 @@ class TestFishingStaminaRetry(unittest.TestCase):
                     nonlocal tired, dialogue_open
                     meals.append(True)
                     tired = False
-                    self.assertEqual(pre_eat_settle_s, 0.12)
+                    self.assertEqual(pre_eat_settle_s, 0.35)
                     dialogue_open = True
                     self.assertFalse(pre_eat_ready_fn(frame))
                     dialogue_open = False

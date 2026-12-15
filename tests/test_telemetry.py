@@ -835,11 +835,11 @@ class TestStructuredTelemetry(unittest.TestCase):
         from maapetit.agent.action import coastal_fishing as cf_mod
 
         for raw_param, expected_strategy in (
-            ({}, "flick_cast"),
+            ({}, "center_recheck"),
             ({"cast_strategy": "flick_cast"}, "flick_cast"),
-            ({"cast_strategy": "classic"}, "flick_cast"),
+            ({"cast_strategy": "classic"}, "center_recheck"),
             ({"cast_strategy": "center_recheck"}, "center_recheck"),
-            ({"cast_strategy": "unknown_value"}, "flick_cast"),
+            ({"cast_strategy": "unknown_value"}, "center_recheck"),
         ):
             with self.subTest(raw_param=raw_param):
                 adapter = SimpleNamespace(
@@ -1104,6 +1104,11 @@ class TestStructuredTelemetry(unittest.TestCase):
         data = posted[0]["data"]
         self.assertIn(data["os"], ("windows", "linux", "macos"))
         self.assertIn(data["ort_provider"], ("dml", "dml_fallback_cpu", "cpu", "dml_requested", "cpu_default", "unknown"))
+        self.assertGreaterEqual(tm.DAILY_EVENT_LIMIT, 40)
+        if os.cpu_count():
+            self.assertGreater(int(data.get("cpu_cores", 0)), 0)
+        if os.name == "nt":
+            self.assertTrue(str(data.get("os_major", "")).startswith("win"))
 
     def test_inland_tree_and_auto_recovery_record_task_metrics(self) -> None:
         from types import SimpleNamespace

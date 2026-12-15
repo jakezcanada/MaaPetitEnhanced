@@ -22,16 +22,9 @@ struct TauriEventSink(tauri::AppHandle);
 impl events::EventSink for TauriEventSink {
     fn emit(&self, event: &events::CoreEvent) -> bool {
         let (event_name, result) = match event {
-            events::CoreEvent::MaaCallback { message, details } => (
-                "maa-callback",
-                self.0.emit(
-                    "maa-callback",
-                    core_commands::types::MaaCallbackEvent {
-                        message: message.clone(),
-                        details: details.clone(),
-                    },
-                ),
-            ),
+            events::CoreEvent::MaaCallback(event) => {
+                ("maa-callback", self.0.emit("maa-callback", event))
+            }
             events::CoreEvent::AgentOutput {
                 instance_id,
                 stream,
@@ -339,6 +332,7 @@ pub fn run() {
             }
 
             app.manage(maa_state);
+            app.manage(Arc::new(commands::minimap::MinimapState::default()));
 
             // 创建主窗口前清理可重建的 WebView2 磁盘缓存（此时 WebView2 尚未锁定文件）
             if let Ok(data_dir) = core_commands::utils::get_app_data_dir() {
@@ -543,6 +537,13 @@ pub fn run() {
             commands::core_bridge::send_external_notifications_v2,
             commands::core_bridge::test_external_notification,
             commands::core_bridge::test_external_notification_v2,
+            commands::core_bridge::wx_start,
+            commands::core_bridge::wx_poll,
+            commands::core_bridge::wx_confirm,
+            commands::core_bridge::wx_clear,
+            commands::core_bridge::wx_restore,
+            commands::core_bridge::wx_set_automatic,
+            commands::core_bridge::wx_unlink,
             commands::core_bridge::qq_bind_start,
             commands::core_bridge::qq_bind_poll,
             // 系统相关命令
@@ -579,11 +580,32 @@ pub fn run() {
             commands::tray::update_tray_tooltip,
             commands::tray::update_tray_menu,
             // 配置同步命令（WebUI 实时同步）
+            commands::core_bridge::load_desktop_config,
             commands::core_bridge::save_desktop_config,
+            commands::core_bridge::reset_locked_config_secrets,
             commands::core_bridge::take_config_recovery_notice,
             // 匿名遥测命令
             commands::core_bridge::telemetry_init,
             commands::core_bridge::telemetry_set_enabled,
+            // 悬浮小地图命令
+            commands::minimap::open_minimap_window,
+            commands::minimap::close_minimap_window,
+            commands::minimap::set_minimap_edit_mode,
+            commands::minimap::set_minimap_window_mode,
+            commands::minimap::set_minimap_allow_capture,
+            commands::minimap::save_minimap_screenshot,
+            commands::minimap::get_minimap_edit_mode,
+            commands::minimap::get_minimap_visible,
+            commands::minimap::sync_minimap_settings,
+            commands::minimap::get_minimap_settings,
+            commands::minimap::set_minimap_auto_show,
+            commands::minimap::get_minimap_snapshot,
+            commands::minimap::list_cached_islands,
+            commands::minimap::get_minimap_island_objects,
+            commands::minimap::get_minimap_pano_data_url,
+            commands::minimap::get_minimap_overrides,
+            commands::minimap::save_minimap_overrides,
+            commands::minimap::request_minimap_navigate,
         ])
         .on_window_event(|window, event| {
             if window.label() != "main" {

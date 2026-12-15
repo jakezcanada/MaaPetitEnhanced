@@ -94,6 +94,9 @@ class _FakeFoodVision:
     def inspect(self, _frame):
         return self._state
 
+    def eat_rejected(self, _frame):
+        return False
+
 
 class _FakeClock:
     def __init__(self, step: float = 0.2):
@@ -218,7 +221,8 @@ class FishingSharedTests(unittest.TestCase):
                 fishing_vision=stub_vision,
             )
         self.assertEqual(res_fail, fs.StaminaExhausted(frame="f_fail"))
-        self.assertTrue(any("连续 2 次按 Z" in m for m in rt_fail.logs))
+        self.assertFalse(any("连续 2 次按 Z" in m for m in rt_fail.logs))
+        self.assertTrue(any("未能确认体力恢复" in m for m in rt_fail.logs))
 
     def test_try_fallback_eat_returns_typed_outcomes_without_embedding_stop_policy(self) -> None:
         self.assertNotIn("continue_on_unconfirmed", inspect.signature(fs.try_fallback_eat).parameters)
@@ -230,6 +234,10 @@ class FishingSharedTests(unittest.TestCase):
             return ref
 
         def _eat_unconfirmed(*_a, **_kw):
+            self.assertEqual(_kw["max_attempts"], 2)
+            self.assertEqual(_kw["pre_eat_settle_s"], 0.35)
+            self.assertEqual(_kw["pre_eat_timeout_s"], 5.2)
+            self.assertTrue(callable(_kw["eat_rejected_fn"]))
             events.append("eat")
             return (False, 0, None)
 
@@ -432,6 +440,8 @@ class FishingSharedTests(unittest.TestCase):
             incomplete_reel_log_fmt="第 {cast_idx} 竿收线未完成（{reel_outcome}）。",
         )
         self.assertEqual(res_inc, fs.CastMiss(stopped=False))
+        self.assertTrue(res_inc.after_bite)
+        self.assertEqual(res_inc.cause, "reel_incomplete")
         self.assertTrue(any("收线未完成" in m for m in rt.logs))
 
         seen_recognize_name: list[bool] = []
@@ -725,7 +735,7 @@ class FishingSharedTests(unittest.TestCase):
             submitted_samples[0]["extra_meta"],
             {
                 "target_quality": "all",
-                "cast_strategy": "flick_cast",
+                "cast_strategy": "center_recheck",
                 "ocean_side": "right",
                 "ocean_mode": "ai_seg",
             },

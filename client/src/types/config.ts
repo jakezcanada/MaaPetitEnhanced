@@ -249,6 +249,8 @@ export interface HotkeySettings {
 // 运行时为明文；落盘由 Rust 使用系统凭据库中的密钥加密。
 export interface CustomWebhookNotificationConfig {
   id: string;
+  /** Automatic delivery is enabled when omitted. */
+  enabled?: boolean;
   type: 'customWebhook';
   url: string;
   /** 每行一个 "名称: 值" 形式的请求头，可为空 */
@@ -264,6 +266,8 @@ export interface CustomWebhookNotificationConfig {
  */
 export interface QqBotNotificationConfig {
   id: string;
+  /** Automatic delivery is enabled when omitted. */
+  enabled?: boolean;
   type: 'qqBot';
   format?: 'plain' | 'markdown';
   appId: string;
@@ -418,6 +422,7 @@ export interface AppSettings {
   preflightAcks?: string[]; // 运行前检查中选择不再提示的项目
   externalNotification?: ExternalNotificationSettings; // 外部通知设置（多渠道 + 投递条件）
   hotkeys?: HotkeySettings; // 快捷键设置
+  minimap?: import('../windows/minimapTypes').MinimapSettings;
   tcpCompatMode?: boolean; // 通信兼容模式，强制使用 TCP 而非 IPC
   webServerEnabled?: boolean; // Web 服务器是否启用（默认 false，重启生效）
   allowLanAccess?: boolean; // Web UI 允许局域网访问（绑定 0.0.0.0，重启生效）

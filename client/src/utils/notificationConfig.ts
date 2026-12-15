@@ -6,6 +6,7 @@ import type {
 import { defaultExternalNotificationSettings } from '@/types/config';
 import { generateId } from '@/stores/helpers';
 import { decryptSecret } from '@/utils/secretCrypto';
+import { isChannelLocked, makeLegacyChannelId, type LockedSecretEntry } from '@/utils/lockedSecrets';
 
 /**
  * 外部通知配置的加载 / 持久化转换。
@@ -60,13 +61,14 @@ function asString(value: unknown): string {
 export function withFieldDefaults(config: ExternalNotificationConfig): ExternalNotificationConfig {
   // Only persist and dispatch fields belonging to this channel. In particular,
   // qqMarkdown is a per-send payload, never part of the saved configuration.
-  const { id } = config;
+  const { id, enabled } = config;
+  const common = { id, ...(typeof enabled === 'boolean' ? { enabled } : {}) };
   switch (config.type) {
     case 'customWebhook':
-      return { id, type: config.type, url: asString(config.url), headers: asString(config.headers), body: asString(config.body) };
+      return { ...common, type: config.type, url: asString(config.url), headers: asString(config.headers), body: asString(config.body) };
     case 'qqBot':
       return {
-        id, type: config.type,
+        ...common, type: config.type,
         format: config.format === 'markdown' ? 'markdown' : 'plain',
         appId: asString(config.appId),
         appSecret: asString(config.appSecret),
@@ -75,9 +77,24 @@ export function withFieldDefaults(config: ExternalNotificationConfig): ExternalN
   }
 }
 
+/** Channels eligible for user initiated reminders and other direct notifications. */
+export function getConfiguredExternalNotificationConfigs(
+  settings: ExternalNotificationSettings,
+): ExternalNotificationConfig[] {
+  if (!settings.delivery.enable) return [];
+  return settings.configs.filter((config) => {
+    if (config.enabled === false) return false;
+    if (config.type === 'qqBot') {
+      return Boolean(config.appId.trim() && config.appSecret.trim() && config.userOpenid.trim());
+    }
+    return Boolean(config.url.trim());
+  });
+}
+
 function normalizeSettings(
   raw: ExternalNotificationSettings | undefined,
   map: (value: string) => string,
+  lockedSecrets: readonly LockedSecretEntry[] = [],
 ): ExternalNotificationSettings {
   if (!raw || typeof raw !== 'object') {
     return {
@@ -85,23 +102,37 @@ function normalizeSettings(
       configs: [],
     };
   }
+  // 后端按配置文件里的「原始数组下标」记录锁定项，过滤非法条目时必须保留 rawIndex，
+  // 否则前置非法渠道会让后续锁定渠道的合成键与后端记录错位。
   const configs = Array.isArray(raw.configs)
     ? raw.configs
+        .map((c, rawIndex) => ({ c, rawIndex }))
         .filter(
-          (c): c is ExternalNotificationConfig =>
+          ({ c }) =>
             !!c &&
             typeof c === 'object' &&
             (c.type === 'customWebhook' || c.type === 'qqBot'),
         )
-        .map((c) =>
-          mapConfigFields(
+        .map(({ c, rawIndex }) => {
+          const hasId = typeof c.id === 'string' && c.id.length > 0;
+          let resolvedId: string;
+          if (hasId) {
+            resolvedId = c.id;
+          } else if (isChannelLocked(lockedSecrets, '', rawIndex)) {
+            // 缺失 id 且处于锁定态的旧渠道分配确定性合成键，既避免删除前序渠道时下标漂移，
+            // 又可在 Rust 保存回填时还原为空串以维持原 AAD（notification::field）。
+            resolvedId = makeLegacyChannelId(rawIndex);
+          } else {
+            resolvedId = generateId();
+          }
+          return mapConfigFields(
             withFieldDefaults({
               ...c,
-              id: typeof c.id === 'string' && c.id ? c.id : generateId(),
+              id: resolvedId,
             }),
             map,
-          ),
-        )
+          );
+        })
     : [];
   return {
     delivery: {
@@ -120,18 +151,20 @@ function normalizeSettings(
 export function loadExternalNotificationSettings(
   settings: AppSettings,
   projectName?: string,
+  lockedSecrets: readonly LockedSecretEntry[] = [],
 ): ExternalNotificationSettings {
   const raw = settings.externalNotification;
   if (raw?.configs !== undefined && !Array.isArray(raw.configs)) {
     console.warn('[notification] externalNotification 配置结构损坏，已关闭外部通知');
     return normalizeSettings(undefined, (v) => v);
   }
-  return normalizeSettings(raw, (v) => decryptField(v, projectName));
+  return normalizeSettings(raw, (v) => decryptField(v, projectName), lockedSecrets);
 }
 
 /** 生成内存快照。写文件前由 configService 调用 Rust 加密。 */
 export function serializeExternalNotificationSettings(
   settings: ExternalNotificationSettings,
+  lockedSecrets: readonly LockedSecretEntry[] = [],
 ): ExternalNotificationSettings {
-  return normalizeSettings(settings, (v) => v);
+  return normalizeSettings(settings, (v) => v, lockedSecrets);
 }
